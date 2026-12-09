@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Bowen Street
+# SPDX-License-Identifier: AGPL-3.0-only
+# marlene pre-commit check. Any failure aborts the commit.
+# Enable once per clone:   git config core.hooksPath .githooks
+# Skip in an emergency:    git commit --no-verify
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "pre-commit: cargo not found; install Rust or commit with --no-verify" >&2
+    exit 1
+fi
+
+# Note: the checks run on the working tree, so unstaged edits are checked too.
+if ! git diff --quiet; then
+    echo "pre-commit: note: you have unstaged changes; they are included in the checks" >&2
+fi
+
+step() {
+    local name="$1"
+    shift
+    echo "pre-commit: ${name}..." >&2
+    if ! "$@"; then
+        echo "" >&2
+        echo "pre-commit: FAILED at '${name}'. Commit aborted." >&2
+        exit 1
+    fi
+}
+
+# Every Rust file (tracked or new, not ignored) must start with the copyright
+# line and the SPDX licence line.
+check_headers() {
+    local missing
+    missing=$(git ls-files --cached --others --exclude-standard -- '*.rs' |
+        while read -r file; do
+            [ -f "$file" ] || continue
+            head -n 1 "$file" | grep -Eq '^// Copyright \(c\) [0-9]{4} Bowen Street$' || { echo "$file"; continue; }
+            sed -n '2p' "$file" | grep -Eq '^// SPDX-License-Identifier: AGPL-3\.0-only$' || echo "$file"
+        done)
+    if [ -n "$missing" ]; then
+        echo "missing '// Copyright (c) <year> Bowen Street' on line 1 and" >&2
+        echo "'// SPDX-License-Identifier: AGPL-3.0-only' on line 2 of:" >&2
+        echo "$missing" >&2
+        return 1
+    fi
+}
+
+step "copyright headers" check_headers
+step "cargo fmt --check" cargo fmt --all -- --check
+step "cargo clippy (all features)" cargo clippy --all-targets --all-features --locked -- -D warnings
+step "cargo clippy (no default features)" cargo clippy --all-targets --no-default-features --locked -- -D warnings
+# Tests with a line-coverage floor (offline: mock only). Falls back to a plain test run.
+if cargo llvm-cov --version >/dev/null 2>&1; then
+    step "cargo llvm-cov (>= 85% lines)" cargo llvm-cov --all-features --locked --fail-under-lines 85 --summary-only
+else
+    echo "pre-commit: cargo-llvm-cov missing; install: cargo install cargo-llvm-cov --locked && rustup component add llvm-tools-preview" >&2
+    step "cargo test" cargo test --all-features --locked
+fi
+step "cargo doc" env RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
+
+echo "pre-commit: all checks passed" >&2

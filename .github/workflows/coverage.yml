@@ -1,0 +1,73 @@
+name: Coverage
+
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  coverage:
+    # Run when `ok-to-test` is added, and on later pushes while it stays on.
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'ok-to-test') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ok-to-test')
+    runs-on: ubuntu-latest
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@cargo-llvm-cov
+
+      # Baseline: the main commit this branch started from. Skipped for forks,
+      # which cannot use OIDC to upload a report for main.
+      - name: Find the base commit
+        id: base
+        if: ${{ !github.event.pull_request.head.repo.fork }}
+        env:
+          BASE_TIP: ${{ github.event.pull_request.base.sha }}
+        run: echo "sha=$(git merge-base "$BASE_TIP" "$HEAD_SHA")" >> "$GITHUB_OUTPUT"
+
+      - name: Base coverage
+        id: base_coverage
+        if: ${{ steps.base.outputs.sha }}
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          git checkout --detach "$BASE_SHA"
+          cargo llvm-cov --all-features --locked --lcov --output-path "$RUNNER_TEMP/base.info"
+
+      - name: Upload base coverage
+        if: ${{ steps.base_coverage.outcome == 'success' }}
+        uses: codecov/codecov-action@v7
+        with:
+          use_oidc: true
+          files: ${{ runner.temp }}/base.info
+          disable_search: true
+          override_commit: ${{ steps.base.outputs.sha }}
+          override_branch: ${{ github.event.pull_request.base.ref }}
+
+      - name: Pull request coverage
+        run: |
+          git checkout --detach "$HEAD_SHA"
+          cargo llvm-cov --all-features --locked --lcov --output-path "$RUNNER_TEMP/head.info"
+
+      - name: Upload pull request coverage
+        uses: codecov/codecov-action@v7
+        with:
+          use_oidc: true
+          files: ${{ runner.temp }}/head.info
+          disable_search: true
+          # Fork pull requests upload without a token; don't fail them on upload errors.
+          fail_ci_if_error: ${{ !github.event.pull_request.head.repo.fork }}

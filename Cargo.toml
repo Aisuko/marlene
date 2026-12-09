@@ -1,0 +1,32 @@
+[package]
+name = "marlene"
+version = "0.1.1"
+edition = "2024"
+rust-version = "1.88"
+authors = ["Bowen Street"]
+description = "A small, model-driven SDK for defining and running AI agents in Rust."
+license = "AGPL-3.0-only"
+repository = "https://github.com/Aisuko/marlene"
+documentation = "https://docs.rs/marlene"
+readme = "README.md"
+keywords = ["agent", "llm", "ai", "tools"]
+categories = ["api-bindings", "asynchronous"]
+include = [
+    "/src",
+    "/tests",
+    "/README.md",
+    "/LICENSE",
+]
+
+[dependencies]
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+
+[package.metadata.docs.rs]
+all-features = true
