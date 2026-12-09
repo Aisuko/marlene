@@ -6,7 +6,8 @@
 use async_trait::async_trait;
 use marlene::mock::{self, MockModel};
 use marlene::{
-    Agent, AllowDeclared, Error, Limits, ModelError, Skill, Tool, ToolError, ToolSpec, run,
+    Agent, AllowDeclared, Error, Limits, ModelError, Skill, SkillCtx, Tool, ToolError, ToolSpec,
+    run,
 };
 use serde_json::{Value, json};
 
@@ -30,17 +31,22 @@ impl Tool for Named {
     }
 }
 
-struct Bag(Vec<(&'static str, bool)>);
+/// A skill named after its one tool; it passes the model's input straight through.
+struct Bag(&'static str, bool);
 
+#[async_trait]
 impl Skill for Bag {
     fn name(&self) -> &str {
-        "bag"
+        self.0
+    }
+    fn description(&self) -> &str {
+        "test skill"
+    }
+    async fn run(&self, input: Value, ctx: &SkillCtx<'_>) -> Result<Value, ToolError> {
+        ctx.call(self.0, input).await
     }
     fn tools(&self) -> Vec<Box<dyn Tool>> {
-        self.0
-            .iter()
-            .map(|&(n, f)| Box::new(Named(n, f)) as Box<dyn Tool>)
-            .collect()
+        vec![Box::new(Named(self.0, self.1))]
     }
 }
 
@@ -54,7 +60,10 @@ impl Agent for TestAgent {
         "be brief"
     }
     fn skills(&self) -> Vec<Box<dyn Skill>> {
-        vec![Box::new(Bag(self.0.clone()))]
+        self.0
+            .iter()
+            .map(|&(n, f)| Box::new(Bag(n, f)) as Box<dyn Skill>)
+            .collect()
     }
 }
 

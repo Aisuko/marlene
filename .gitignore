@@ -43,3 +43,4 @@ process/
 # Run logs
 logs/
 reference/
+lcov.info

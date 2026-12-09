@@ -4,9 +4,12 @@
 //! # marlene
 //!
 //! A small Rust runtime for AI agents. Implement [`Agent`] with [`Skill`]s
-//! and [`Tool`]s; [`run`] drives the loop: call the [`Model`], run the tools
-//! it picks (if the [`Policy`] allows), repeat until it answers or the step limit
-//! is hit. Every step goes
+//! and [`Tool`]s. The model sees skills (one skill = one action); a skill runs
+//! its tools through a governed [`SkillCtx`] (by default one by one, in order).
+//! [`run`] drives the loop: call the [`Model`], run the skills
+//! it picks (if the [`Policy`] allows, for the skill and for each tool call it makes),
+//! repeat until it answers or the step limit
+//! is hit. With the `mcp` feature, tools of an MCP server are ordinary [`Tool`]s (`mcp` module). Every step goes
 //! to [`LogSink`]s (live print, JSONL) and a log can be [`replay()`]ed offline.
 //! [`cli::main`] makes your agent a binary with `run`, `show` and `replay` commands and launch flags; a [`Profile`] picks one of the models the agent defines ([`Agent::model`]).
 //!
@@ -33,6 +36,7 @@
 //! struct Maths;
 //! impl Skill for Maths {
 //!     fn name(&self) -> &str { "maths" }
+//!     fn description(&self) -> &str { "Arithmetic" }
 //!     fn tools(&self) -> Vec<Box<dyn Tool>> { vec![Box::new(Add)] }
 //! }
 //! struct Calc;
@@ -44,7 +48,7 @@
 //!
 //! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
 //! let model = MockModel::new([
-//!     mock::tool_use("1", "add", json!({"a": 2, "b": 3})),
+//!     mock::tool_use("1", "maths", json!({"a": 2, "b": 3})),
 //!     mock::text("2 + 3 = 5"),
 //! ]);
 //! let result = run(&Calc, "2 + 3?", &model, &AllowDeclared, &[], &Limits::steps(10)).await.unwrap();
@@ -60,6 +64,8 @@ pub mod cli;
 pub mod error;
 pub mod limits;
 pub mod log;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod message;
 pub mod mock;
 pub mod model;
@@ -83,5 +89,5 @@ pub use model::{
 pub use policy::{AllowDeclared, Decision, Policy, PolicyError};
 pub use profile::Profile;
 pub use replay::replay;
-pub use skill::Skill;
+pub use skill::{Skill, SkillCtx};
 pub use tool::{Tool, ToolError, ToolSpec};

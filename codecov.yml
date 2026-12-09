@@ -7,3 +7,7 @@ coverage:
     patch:
       default:
         informational: true
+
+# Pull request comment: coverage chart, then the coverage table.
+comment:
+  layout: "reach, sunburst, diff, files"

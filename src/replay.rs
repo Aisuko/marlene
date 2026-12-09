@@ -3,7 +3,7 @@
 
 //! Replay a logged run with recorded model replies and tool results.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -15,18 +15,26 @@ use crate::log::{Emitter, Event, EventKind, LogSink, unknown_outcomes};
 use crate::message::ToolUse;
 use crate::model::{Model, ModelError, ModelRequest, ModelResponse};
 use crate::policy::{Decision, Policy, PolicyError};
-use crate::skill::Skill;
+use crate::skill::{Skill, SkillCtx};
 use crate::tool::{Tool, ToolError, ToolSpec};
 
 type Queue = Arc<Mutex<VecDeque<(Value, Value, bool)>>>;
 
-/// A tool call that reached `tool_started`, with its result if the log has one.
+/// A call that reached `tool_started`, with its result if the log has one.
 struct Started {
     id: String,
     name: String,
     input: Value,
+    /// For a skill's own tool call: the skill's name.
+    skill: Option<String>,
     result: Option<(Value, bool)>,
 }
+
+/// Per skill call id, one entry per run of that call (a model may reuse ids across
+/// steps): the tool calls it made, in order.
+type Inner = Arc<Mutex<HashMap<String, VecDeque<Vec<(String, Value)>>>>>;
+/// Per skill call id, the logged results, one per run.
+type Results = Arc<Mutex<HashMap<String, VecDeque<(Value, bool)>>>>;
 
 struct Recorded(ToolSpec, Queue);
 
@@ -66,20 +74,60 @@ impl Policy for Logged {
 struct Replayed {
     name: String,
     instructions: String,
-    tools: Vec<(ToolSpec, Queue)>,
+    skills: Vec<Replay>,
 }
 
-struct Recording(Vec<(ToolSpec, Queue)>);
+/// A skill from the log: it repeats the tool calls the log shows under its call
+/// id (through the context, so allowlist, decisions and events are as before)
+/// and returns the logged skill result. It never runs real code.
+#[derive(Clone)]
+struct Replay {
+    spec: ToolSpec,
+    tools: Vec<(ToolSpec, Queue)>,
+    inner: Inner,
+    results: Results,
+}
 
-impl Skill for Recording {
+#[async_trait]
+impl Skill for Replay {
     fn name(&self) -> &str {
-        "replay"
+        &self.spec.name
+    }
+    fn description(&self) -> &str {
+        &self.spec.description
+    }
+    fn input_schema(&self) -> Value {
+        self.spec.input_schema.clone()
     }
     fn tools(&self) -> Vec<Box<dyn Tool>> {
-        self.0
+        self.tools
             .iter()
             .map(|(s, q)| Box::new(Recorded(s.clone(), q.clone())) as Box<dyn Tool>)
             .collect()
+    }
+    async fn run(&self, _: Value, ctx: &SkillCtx<'_>) -> Result<Value, ToolError> {
+        let id = ctx.call_id();
+        let calls = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(id)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or_default();
+        for (tool, input) in calls {
+            let _ = ctx.call(&tool, input).await;
+        }
+        let logged = self
+            .results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(id)
+            .and_then(VecDeque::pop_front);
+        match logged {
+            Some((out, false)) => Ok(out),
+            Some((out, true)) => Err(ToolError::Failed(out.as_str().unwrap_or_default().into())),
+            None => Err(ToolError::Failed("replay: skill call not in log".into())),
+        }
     }
 }
 
@@ -91,7 +139,10 @@ impl Agent for Replayed {
         &self.instructions
     }
     fn skills(&self) -> Vec<Box<dyn Skill>> {
-        vec![Box::new(Recording(self.tools.clone()))]
+        self.skills
+            .iter()
+            .map(|s| Box::new(s.clone()) as Box<dyn Skill>)
+            .collect()
     }
 }
 
@@ -182,7 +233,9 @@ pub async fn replay(events: &[Event], sinks: &[&dyn LogSink]) -> Result<RunResul
     check_complete(events)?;
     let mut requests = VecDeque::new();
     let mut replies = VecDeque::new();
-    let mut calls: HashMap<String, (String, Value)> = HashMap::new();
+    let mut calls: HashMap<String, (String, Value, Option<String>)> = HashMap::new();
+    let inner: Inner = Inner::default();
+    let mut skill_tools: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut decisions: HashMap<String, VecDeque<Decision>> = HashMap::new();
     let mut started: Vec<Started> = vec![];
     let first_tools: Vec<&str> = events
@@ -195,10 +248,11 @@ pub async fn replay(events: &[Event], sinks: &[&dyn LogSink]) -> Result<RunResul
         })
         .unwrap_or_default();
     for e in events {
+        // A skill's own calls are kept: the skill's allowlist denies again by itself.
         let declared = |id: &String| {
             calls
                 .get(id)
-                .is_some_and(|(n, _)| first_tools.contains(&n.as_str()))
+                .is_some_and(|(n, _, p)| p.is_some() || first_tools.contains(&n.as_str()))
         };
         match &e.kind {
             EventKind::ModelRequest { request } => requests.push_back(request.clone()),
@@ -208,11 +262,32 @@ pub async fn replay(events: &[Event], sinks: &[&dyn LogSink]) -> Result<RunResul
                     .ok_or_else(|| Error::Replay("log has a reply with no request".into()))?;
                 replies.push_back((request, Ok(response.clone())));
             }
-            EventKind::ToolCall { id, name, input } => {
-                calls.insert(id.clone(), (name.clone(), input.clone()));
+            EventKind::ToolCall {
+                id,
+                name,
+                input,
+                parent,
+            } => {
+                if let Some(parent) = parent {
+                    if let Some(run) = inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(parent)
+                        .and_then(VecDeque::back_mut)
+                    {
+                        run.push((name.clone(), input.clone()));
+                    }
+                    if let Some((skill, _, _)) = calls.get(parent) {
+                        skill_tools
+                            .entry(skill.clone())
+                            .or_default()
+                            .insert(name.clone());
+                    }
+                }
+                calls.insert(id.clone(), (name.clone(), input.clone(), parent.clone()));
             }
-            // The allowlist denies an undeclared tool again by itself, so only
-            // decisions about declared tools are kept for the policy.
+            // The allowlist denies an undeclared skill again by itself, so only
+            // decisions about declared calls are kept for the policy.
             EventKind::Allowed { id } | EventKind::Denied { id, .. } if !declared(id) => {}
             EventKind::Allowed { id } => decisions
                 .entry(id.clone())
@@ -223,11 +298,24 @@ pub async fn replay(events: &[Event], sinks: &[&dyn LogSink]) -> Result<RunResul
                 .or_default()
                 .push_back(Decision::Deny(reason.clone())),
             EventKind::ToolStarted { id } => {
-                if let Some((name, input)) = calls.get(id) {
+                if let Some((name, input, parent)) = calls.get(id) {
+                    // A new run of a skill call starts here; its tool calls follow.
+                    if parent.is_none() {
+                        inner
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .entry(id.clone())
+                            .or_default()
+                            .push_back(vec![]);
+                    }
                     started.push(Started {
                         id: id.clone(),
                         name: name.clone(),
                         input: input.clone(),
+                        skill: parent
+                            .as_ref()
+                            .and_then(|p| calls.get(p))
+                            .map(|c| c.0.clone()),
                         result: None,
                     });
                 }
@@ -261,34 +349,67 @@ pub async fn replay(events: &[Event], sinks: &[&dyn LogSink]) -> Result<RunResul
         )));
     }
     let first = replies.front().map(|(r, _)| r.clone());
-    let mut queues: HashMap<String, Queue> = HashMap::new();
+    // Results of the model's skill calls by call id; results of a skill's tool
+    // calls queue up per (skill, tool).
+    let results: Results = Results::default();
+    let mut queues: HashMap<(String, String), Queue> = HashMap::new();
     for Started {
+        id,
         name,
         input,
+        skill,
         result,
-        ..
     } in started
     {
         let (out, is_err) = result.unwrap_or((Value::Null, true));
+        let Some(skill) = skill else {
+            results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(id)
+                .or_default()
+                .push_back((out, is_err));
+            continue;
+        };
         queues
-            .entry(name)
+            .entry((skill, name))
             .or_default()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_back((input, out, is_err));
     }
-    let tools = first
+    let skills = first
         .iter()
         .flat_map(|r| r.tools.clone())
-        .map(|s| {
-            let q = queues.remove(&s.name).unwrap_or_default();
-            (s, q)
+        .map(|spec| {
+            // Every tool the log shows this skill calling, even if it never ran.
+            let names = skill_tools.remove(&spec.name).unwrap_or_default();
+            let tools = names
+                .into_iter()
+                .map(|n| {
+                    let q = queues
+                        .remove(&(spec.name.clone(), n.clone()))
+                        .unwrap_or_default();
+                    let tool = ToolSpec {
+                        name: n.clone(),
+                        description: String::new(),
+                        input_schema: Value::Null,
+                    };
+                    (tool, q)
+                })
+                .collect();
+            Replay {
+                spec,
+                tools,
+                inner: inner.clone(),
+                results: results.clone(),
+            }
         })
         .collect();
     let agent = Replayed {
         name: agent.clone(),
         instructions: first.map(|r| r.system).unwrap_or_default(),
-        tools,
+        skills,
     };
     let model = Replies(Mutex::new(replies));
     // Same limits as logged, but the time limit is not enforced: replay never

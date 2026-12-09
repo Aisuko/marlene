@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use marlene::mock::{self, MockModel};
 use marlene::{
     Agent, AllowDeclared, Decision, Error, Event, EventKind, Limits, LogSink, Model, ModelError,
-    ModelRequest, ModelResponse, Policy, PolicyError, Skill, Tool, ToolError, ToolSpec, ToolUse,
-    replay, run,
+    ModelRequest, ModelResponse, Policy, PolicyError, Skill, SkillCtx, Tool, ToolError, ToolSpec,
+    ToolUse, replay, run,
 };
 use serde_json::{Value, json};
 
@@ -36,9 +36,16 @@ impl Tool for Slow {
 
 struct Pack(Duration);
 
+#[async_trait]
 impl Skill for Pack {
     fn name(&self) -> &str {
-        "pack"
+        "slow"
+    }
+    fn description(&self) -> &str {
+        "test skill"
+    }
+    async fn run(&self, input: Value, ctx: &SkillCtx<'_>) -> Result<Value, ToolError> {
+        ctx.call("slow", input).await
     }
     fn tools(&self) -> Vec<Box<dyn Tool>> {
         vec![Box::new(Slow(self.0))]

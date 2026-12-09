@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use marlene::mock::{self, MockModel};
 use marlene::{
-    Agent, Error, Event, EventKind, JsonlSink, LogSink, Skill, Tool, ToolError, ToolSpec,
+    Agent, Error, Event, EventKind, JsonlSink, LogSink, Skill, SkillCtx, Tool, ToolError, ToolSpec,
 };
 use marlene::{AllowDeclared, Limits, read_log, replay, run};
 use serde_json::{Value, json};
@@ -35,9 +35,16 @@ impl Tool for Echo {
 
 struct Pack;
 
+#[async_trait]
 impl Skill for Pack {
     fn name(&self) -> &str {
-        "pack"
+        "echo"
+    }
+    fn description(&self) -> &str {
+        "test skill"
+    }
+    async fn run(&self, input: Value, ctx: &SkillCtx<'_>) -> Result<Value, ToolError> {
+        ctx.call("echo", input).await
     }
     fn tools(&self) -> Vec<Box<dyn Tool>> {
         vec![Box::new(Echo)]
@@ -132,8 +139,9 @@ async fn every_step_reaches_every_sink_and_the_file() {
     assert_eq!(
         names(&events),
         [
-            "start", "request", "reply", "call", "allowed", "started", "result", "request",
-            "reply", "call", "allowed", "started", "result", "request", "reply", "end"
+            "start", "request", "reply", "call", "allowed", "started", "call", "allowed",
+            "started", "result", "result", "request", "reply", "call", "allowed", "started",
+            "call", "allowed", "started", "result", "result", "request", "reply", "end"
         ]
     );
     assert_eq!(read_log(&path).expect("read"), events);
@@ -211,10 +219,15 @@ async fn replay_rejects_a_changed_log() {
     let events = collect.0.lock().expect("lock").clone();
 
     let mut changed = events.clone();
+    // the second `tool_result` is the skill's own (the first is its inner tool call)
+    let mut results = 0;
     for e in &mut changed {
         if let EventKind::ToolResult { output, .. } = &mut e.kind {
-            *output = json!("tampered");
-            break;
+            results += 1;
+            if results == 2 {
+                *output = json!("tampered");
+                break;
+            }
         }
     }
     assert!(replay(&changed, &[]).await.is_err());
@@ -279,7 +292,12 @@ async fn events_carry_one_envelope_in_order() {
     }
     // run-level events are step 0; the rest carry their model call number
     let steps: Vec<_> = events.iter().map(|e| e.step).collect();
-    assert_eq!(steps, [0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 0]);
+    assert_eq!(
+        steps,
+        [
+            0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 0
+        ]
+    );
 
     // JSON keys, and durations only on model_reply and tool_result
     let json = serde_json::to_value(&events[2]).expect("json");
@@ -288,9 +306,16 @@ async fn events_carry_one_envelope_in_order() {
     for key in ["run_id", "seq", "time", "step"] {
         assert!(json.get(key).is_some(), "{key}");
     }
-    let json = serde_json::to_value(&events[6]).expect("json");
+    let json = serde_json::to_value(&events[9]).expect("json");
     assert_eq!(json["type"], "tool_result");
     assert!(json["data"]["duration_ms"].is_u64());
+    // `parent` only on a skill's own tool call
+    let (outer, inner) = (
+        serde_json::to_value(&events[3]).expect("json"),
+        serde_json::to_value(&events[6]).expect("json"),
+    );
+    assert!(outer["data"].get("parent").is_none());
+    assert_eq!(inner["data"]["parent"], outer["data"]["id"]);
 
     // normalized drops run_id, time and durations
     let n = events[2].normalized();
