@@ -9,12 +9,11 @@ use std::time::Instant;
 use crate::error::{Error, Result};
 use crate::limits::{Limits, Timer, within};
 use crate::log::{Emitter, EventKind, LogSink};
-use crate::message::ToolUse;
-use crate::message::{ContentBlock, Message, Role, ToolResult};
+use crate::message::{ContentBlock, Message, Role};
 use crate::model::{InferenceConfig, Model, ModelRequest, Usage};
-use crate::policy::{Decision, Policy};
-use crate::skill::Skill;
-use crate::tool::Tool;
+use crate::policy::Policy;
+use crate::skill::{Skill, SkillCtx, govern};
+use crate::tool::{Tool, ToolError, ToolSpec};
 
 /// An agent: name, instructions, skills and (for the CLI) its models.
 /// Downstream projects implement it.
@@ -122,21 +121,8 @@ pub(crate) async fn run_clocked(
     }
 }
 
-/// The allowlist first (the policy is not asked about an undeclared tool), then
-/// the policy; a policy error is a denial.
-async fn authorize(
-    tools: &BTreeMap<String, Box<dyn Tool>>,
-    policy: &dyn Policy,
-    call: &ToolUse,
-) -> Decision {
-    if !tools.contains_key(&call.name) {
-        return Decision::Deny(format!("tool `{}` is not declared by the agent", call.name));
-    }
-    policy
-        .check(call)
-        .await
-        .unwrap_or_else(|e| Decision::Deny(format!("policy error: {e}")))
-}
+/// One skill's tools by name: its allowlist.
+type Tools = BTreeMap<String, Box<dyn Tool>>;
 
 fn millis(since: Instant) -> u64 {
     since.elapsed().as_millis() as u64
@@ -151,14 +137,32 @@ async fn run_loop(
     limits: &Limits,
     clock: bool,
 ) -> Result<RunResult> {
-    let mut tools: BTreeMap<String, Box<dyn Tool>> = BTreeMap::new();
-    for tool in agent.skills().iter().flat_map(|s| s.tools()) {
-        let name = tool.spec().name;
-        if tools.insert(name.clone(), tool).is_some() {
-            return Err(Error::DuplicateTool(name));
+    let skills = agent.skills();
+    let mut entries: BTreeMap<String, (&dyn Skill, Tools)> = BTreeMap::new();
+    for skill in &skills {
+        let mut tools = Tools::new();
+        for tool in skill.tools() {
+            let name = tool.spec().name;
+            if tools.insert(name.clone(), tool).is_some() {
+                return Err(Error::DuplicateTool(format!("{}/{name}", skill.name())));
+            }
+        }
+        if entries
+            .insert(skill.name().to_string(), (skill.as_ref(), tools))
+            .is_some()
+        {
+            return Err(Error::DuplicateTool(skill.name().to_string()));
         }
     }
-    let specs: Vec<_> = tools.values().map(|t| t.spec()).collect();
+    // The model sees skills, not tools.
+    let specs: Vec<_> = entries
+        .values()
+        .map(|(s, _)| ToolSpec {
+            name: s.name().to_string(),
+            description: s.description().to_string(),
+            input_schema: s.input_schema(),
+        })
+        .collect();
     let mut messages = vec![Message::user(input)];
     let mut usage = Usage::default();
 
@@ -212,58 +216,30 @@ async fn run_loop(
         messages.push(response.message);
         let mut results = Vec::new();
         for call in calls {
-            out.emit(
+            let entry = entries.get(&call.name);
+            let ctx = entry.map(|(_, tools)| SkillCtx::new(tools, policy, out, step, &call.id));
+            let result = govern(
+                out,
                 step,
-                EventKind::ToolCall {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    input: call.input.clone(),
+                policy,
+                timer,
+                entry.is_some(),
+                "agent",
+                None,
+                &call,
+                |input| async {
+                    match (entry, &ctx) {
+                        (Some((skill, _)), Some(ctx)) => skill.run(input, ctx).await,
+                        _ => Err(ToolError::Failed("skill not found".into())),
+                    }
                 },
-            )?;
-            let result = match within(timer, authorize(&tools, policy, &call)).await? {
-                Decision::Deny(reason) => {
-                    out.emit(
-                        step,
-                        EventKind::Denied {
-                            id: call.id.clone(),
-                            reason: reason.clone(),
-                        },
-                    )?;
-                    ToolResult::error(&call.id, format!("denied: {reason}"))
-                }
-                Decision::Allow => {
-                    let tool = &tools[&call.name];
-                    out.emit(
-                        step,
-                        EventKind::Allowed {
-                            id: call.id.clone(),
-                        },
-                    )?;
-                    // If this cannot be recorded, the tool must not run.
-                    out.emit(
-                        step,
-                        EventKind::ToolStarted {
-                            id: call.id.clone(),
-                        },
-                    )?;
-                    let began = Instant::now();
-                    let result = match within(timer, tool.call(call.input)).await? {
-                        Ok(value) => ToolResult::success(&call.id, value),
-                        Err(e) => ToolResult::error(&call.id, e.to_string()),
-                    };
-                    out.emit(
-                        step,
-                        EventKind::ToolResult {
-                            id: call.id,
-                            output: result.content.clone(),
-                            is_error: result.is_error,
-                            duration_ms: millis(began),
-                        },
-                    )?;
-                    result
-                }
-            };
-            results.push(ContentBlock::ToolResult(result));
+            )
+            .await;
+            // A failed log sink inside the skill ends the run.
+            if let Some(e) = ctx.as_ref().and_then(SkillCtx::take_fatal) {
+                return Err(e);
+            }
+            results.push(ContentBlock::ToolResult(result?));
         }
         messages.push(Message {
             role: Role::User,

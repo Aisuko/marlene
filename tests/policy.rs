@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use marlene::mock::{self, MockModel};
 use marlene::{
     Agent, AllowDeclared, Decision, Error, Event, EventKind, Limits, LogSink, Policy, PolicyError,
-    Skill, Tool, ToolError, ToolSpec, ToolUse, replay, run,
+    Skill, SkillCtx, Tool, ToolError, ToolSpec, ToolUse, replay, run,
 };
 use serde_json::{Value, json};
 
@@ -35,9 +35,16 @@ impl Tool for Count {
 
 struct Pack(Arc<AtomicUsize>);
 
+#[async_trait]
 impl Skill for Pack {
     fn name(&self) -> &str {
-        "pack"
+        "count"
+    }
+    fn description(&self) -> &str {
+        "test skill"
+    }
+    async fn run(&self, input: Value, ctx: &SkillCtx<'_>) -> Result<Value, ToolError> {
+        ctx.call("count", input).await
     }
     fn tools(&self) -> Vec<Box<dyn Tool>> {
         vec![Box::new(Count(self.0.clone()))]
@@ -172,6 +179,10 @@ async fn an_allowed_call_is_logged_in_order() {
             "tool_call",
             "allowed",
             "tool_started",
+            "tool_call", // the skill's own call to its tool, nested
+            "allowed",
+            "tool_started",
+            "tool_result",
             "tool_result",
             "model_request",
             "model_reply",

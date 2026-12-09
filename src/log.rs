@@ -83,14 +83,18 @@ pub enum EventKind {
         /// How long the model call took, in milliseconds.
         duration_ms: u64,
     },
-    /// The model proposed a tool call.
+    /// The model proposed a call to a skill, or a skill called one of its tools.
     ToolCall {
-        /// Tool use id.
+        /// Tool use id (`<parent>.<n>` for a skill's own tool call).
         id: String,
-        /// Tool name.
+        /// Skill or tool name.
         name: String,
-        /// Tool input.
+        /// Input.
         input: Value,
+        /// For a tool called by a skill: the id of the skill call. Absent for the
+        /// model's own calls.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
     },
     /// The call passed the allowlist and the policy.
     Allowed {
@@ -275,12 +279,38 @@ pub fn unknown_outcomes(events: &[Event]) -> Vec<usize> {
 /// "outcome unknown", and a log with no `end` or `error` is noted as interrupted.
 pub fn format_log(events: &[Event]) -> Vec<String> {
     let unknown = unknown_outcomes(events);
+    // Calls made by a skill are indented under it.
+    let inner: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ToolCall {
+                id,
+                parent: Some(_),
+                ..
+            } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
     let mut lines: Vec<String> = events
         .iter()
         .enumerate()
-        .map(|(i, e)| match unknown.contains(&i) {
-            true => format!("{}  <- no result: outcome unknown", format_event(e)),
-            false => format_event(e),
+        .map(|(i, e)| {
+            let indent = match &e.kind {
+                EventKind::ToolCall { id, .. }
+                | EventKind::Allowed { id }
+                | EventKind::Denied { id, .. }
+                | EventKind::ToolStarted { id }
+                | EventKind::ToolResult { id, .. }
+                    if inner.contains(&id.as_str()) =>
+                {
+                    "    "
+                }
+                _ => "",
+            };
+            match unknown.contains(&i) {
+                true => format!("{indent}{}  <- no result: outcome unknown", format_event(e)),
+                false => format!("{indent}{}", format_event(e)),
+            }
         })
         .collect();
     if !matches!(
@@ -320,7 +350,18 @@ pub fn format_event(event: &Event) -> String {
                 response.usage.total_tokens()
             )
         }
-        EventKind::ToolCall { name, input, .. } => format!("[{step}] tool {name} {input}"),
+        EventKind::ToolCall {
+            name,
+            input,
+            parent: None,
+            ..
+        } => format!("[{step}] skill {name} {input}"),
+        EventKind::ToolCall {
+            name,
+            input,
+            parent: Some(parent),
+            ..
+        } => format!("[{step}] tool {name} {input} (in skill call {parent})"),
         EventKind::Allowed { id } => format!("[{step}] allowed {id}"),
         EventKind::Denied { id, reason } => format!("[{step}] denied {id}: {reason}"),
         EventKind::ToolStarted { id } => format!("[{step}] started {id}"),

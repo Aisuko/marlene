@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use marlene::mock::{self, MockModel};
 use marlene::{
     Agent, AllowDeclared, Decision, Error, Event, JsonlSink, Limits, LogSink, Model, ModelError,
-    ModelRequest, ModelResponse, Policy, PolicyError, Skill, Tool, ToolError, ToolSpec, ToolUse,
-    cli, read_log, read_log_partial, replay, run,
+    ModelRequest, ModelResponse, Policy, PolicyError, Skill, SkillCtx, Tool, ToolError, ToolSpec,
+    ToolUse, cli, read_log, read_log_partial, replay, run,
 };
 use serde_json::{Value, json};
 
@@ -39,9 +39,16 @@ impl Tool for Work {
 
 struct Pack(Arc<AtomicUsize>, Duration);
 
+#[async_trait]
 impl Skill for Pack {
     fn name(&self) -> &str {
-        "pack"
+        "work"
+    }
+    fn description(&self) -> &str {
+        "test skill"
+    }
+    async fn run(&self, input: Value, ctx: &SkillCtx<'_>) -> Result<Value, ToolError> {
+        ctx.call("work", input).await
     }
     fn tools(&self) -> Vec<Box<dyn Tool>> {
         vec![Box::new(Work(self.0.clone(), self.1))]
@@ -258,7 +265,8 @@ async fn replay_error(events: &[Event]) -> String {
 async fn replay_stops_at_an_interrupted_tool_without_running_it() {
     let (bot, events) = cut_off_tool().await;
     assert_eq!(bot.ran(), 1);
-    assert_eq!(marlene::unknown_outcomes(&events).len(), 1);
+    // the skill call and the tool it was running inside it
+    assert_eq!(marlene::unknown_outcomes(&events).len(), 2);
     let message = replay_error(&events).await;
     assert!(
         message.contains("outcome unknown") && message.contains("`work`"),
@@ -281,11 +289,14 @@ async fn replay_refuses_a_log_that_was_cut_short() {
     .await
     .expect("run");
     let events = log.events();
+    // The first `tool_result` is the skill's inner call; the run's one ends the skill call.
     let position = |kind: &str| {
-        events
-            .iter()
-            .position(|e| serde_json::to_value(e).expect("json")["type"] == kind)
-            .expect(kind)
+        let is = |e: &Event| serde_json::to_value(e).expect("json")["type"] == kind;
+        match kind {
+            "tool_result" => events.iter().rposition(is),
+            _ => events.iter().position(is),
+        }
+        .expect(kind)
     };
     // a crash right after each kind of event
     let cut = |kind: &str| events[..=position(kind)].to_vec();

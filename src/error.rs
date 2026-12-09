@@ -15,6 +15,9 @@ pub enum Error {
     /// Two tools share a name.
     #[error("duplicate tool name: {0}")]
     DuplicateTool(String),
+    /// An MCP server could not be started, reached or listed (feature `mcp`).
+    #[error("mcp error: {0}")]
+    Mcp(String),
     /// A bad profile or command line.
     #[error("{0}")]
     Config(String),
