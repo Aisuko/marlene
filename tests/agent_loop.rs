@@ -5,10 +5,9 @@
 
 use async_trait::async_trait;
 use marlene::mock::{self, MockModel};
-use marlene::{
-    Agent, AllowDeclared, Error, Limits, ModelError, Skill, SkillCtx, Tool, ToolError, ToolSpec,
-    run,
-};
+use marlene::{AllowDeclared, Error, Limits, Skill, SkillCtx, Tool, ToolError, ToolSpec};
+mod common;
+use common::run;
 use serde_json::{Value, json};
 
 struct Named(&'static str, bool);
@@ -52,7 +51,7 @@ impl Skill for Bag {
 
 struct TestAgent(Vec<(&'static str, bool)>);
 
-impl Agent for TestAgent {
+impl common::Pack for TestAgent {
     fn name(&self) -> &str {
         "test"
     }
@@ -102,10 +101,7 @@ async fn tool_call_then_answer() {
 async fn tool_failure_and_unknown_tool_reach_the_model() {
     for (call, text) in [
         ("bad", "boom"),
-        (
-            "missing",
-            "denied: tool `missing` is not declared by the agent",
-        ),
+        ("missing", "denied: `missing` is not declared by the skill"),
     ] {
         let model = MockModel::new([mock::tool_use("1", call, json!({})), mock::text("ok")]);
         let result = run(
@@ -138,7 +134,7 @@ async fn duplicate_tool_names_are_an_error() {
     )
     .await
     .expect_err("duplicate");
-    assert!(matches!(error, Error::DuplicateTool(n) if n == "a"));
+    assert!(matches!(error, Error::DuplicateTool(n) if n == "test/a"));
     assert_eq!(model.call_count(), 0);
 }
 
@@ -172,8 +168,5 @@ async fn model_error_ends_the_run() {
     )
     .await
     .expect_err("model");
-    assert!(matches!(
-        error,
-        Error::Model(ModelError::ScriptExhausted { .. })
-    ));
+    assert!(matches!(error, Error::Skill(m) if m.contains("no scripted response")));
 }

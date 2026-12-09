@@ -3,16 +3,14 @@
 
 //! Errors that stop a run.
 
-use crate::model::ModelError;
-
 /// Errors from running an agent. Tool failures are not errors here: they go
 /// back to the model as error results.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The model call failed.
-    #[error(transparent)]
-    Model(#[from] ModelError),
-    /// Two tools share a name.
+    /// The root skill failed or was denied (text of its error).
+    #[error("{0}")]
+    Skill(String),
+    /// Two tools, or two sub-skills, of one skill share a name.
     #[error("duplicate tool name: {0}")]
     DuplicateTool(String),
     /// An MCP server could not be started, reached or listed (feature `mcp`).

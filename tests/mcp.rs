@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use marlene::mcp::{McpClient, McpTool};
 use marlene::mock::{self, MockModel};
 use marlene::{
-    Agent, Decision, Error, Event, EventKind, Limits, LogSink, Policy, PolicyError, Skill, Tool,
-    ToolError, ToolUse, run,
+    Decision, Error, Event, EventKind, Limits, LogSink, Policy, PolicyError, Skill, Tool,
+    ToolError, ToolUse,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -23,6 +23,8 @@ use rmcp::model::{
 };
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler, ServiceExt};
+mod common;
+use common::run;
 use serde_json::{Value, json};
 
 /// A server with `echo` (returns its input as text) and `explode` (an error result).
@@ -91,7 +93,7 @@ impl Skill for Remote {
 
 struct Bot(Vec<McpTool>);
 
-impl Agent for Bot {
+impl common::Pack for Bot {
     fn name(&self) -> &str {
         "bot"
     }
@@ -166,7 +168,11 @@ async fn an_mcp_tool_runs_through_the_policy_and_is_logged() {
     run(&bot, "go", &model, &policy, &[&log], &Limits::steps(5))
         .await
         .expect("run");
-    assert_eq!(policy.1.load(Ordering::SeqCst), 3, "skill + two MCP tools");
+    assert_eq!(
+        policy.1.load(Ordering::SeqCst),
+        6,
+        "root, two model calls, the skill and two MCP tools"
+    );
     assert_eq!(server.0.load(Ordering::SeqCst), 2);
     let message = model.last_request().expect("request").messages.pop();
     let result = serde_json::to_value(message.expect("message").tool_results()[0]).expect("json");
@@ -183,11 +189,13 @@ async fn an_mcp_tool_runs_through_the_policy_and_is_logged() {
         .expect("lock")
         .iter()
         .filter_map(|e| match &e.kind {
-            EventKind::ToolCall { id, parent, .. } => Some((id.clone(), parent.clone())),
+            EventKind::ToolCall {
+                id, parent, name, ..
+            } if name == "echo" => Some((id.clone(), parent.clone())),
             _ => None,
         })
         .collect();
-    assert_eq!(parents[1], ("1.1".to_string(), Some("1".to_string())));
+    assert_eq!(parents, [("1.2.1".to_string(), Some("1.2".to_string()))]);
 }
 
 #[tokio::test]

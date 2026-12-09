@@ -12,10 +12,12 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use marlene::mock::{self, MockModel};
 use marlene::{
-    Agent, AllowDeclared, Decision, Error, Event, JsonlSink, Limits, LogSink, Model, ModelError,
-    ModelRequest, ModelResponse, Policy, PolicyError, Skill, SkillCtx, Tool, ToolError, ToolSpec,
-    ToolUse, cli, read_log, read_log_partial, replay, run,
+    AllowDeclared, Decision, Error, Event, EventKind, JsonlSink, Limits, LogSink, Model,
+    ModelError, ModelRequest, ModelResponse, Policy, PolicyError, Skill, SkillCtx, Tool, ToolError,
+    ToolSpec, ToolUse, cli, read_log, read_log_partial, replay,
 };
+mod common;
+use common::run;
 use serde_json::{Value, json};
 
 /// A tool that counts its runs and takes `delay` to answer.
@@ -66,7 +68,7 @@ impl Bot {
     }
 }
 
-impl Agent for Bot {
+impl common::Pack for Bot {
     fn name(&self) -> &str {
         "bot"
     }
@@ -78,18 +80,22 @@ impl Agent for Bot {
     }
 }
 
-/// Denies everything and counts how often it is asked.
+/// Denies the calls to `work` and counts how often it is asked about them.
 #[derive(Default)]
 struct Deny(AtomicUsize);
 
 #[async_trait]
 impl Policy for Deny {
-    async fn check(&self, _: &ToolUse) -> Result<Decision, PolicyError> {
+    async fn check(&self, call: &ToolUse) -> Result<Decision, PolicyError> {
+        if call.name != "work" {
+            return Ok(Decision::Allow);
+        }
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(Decision::Deny("closed".into()))
     }
 }
 
+#[derive(Clone)]
 struct SlowModel(MockModel);
 
 #[async_trait]
@@ -265,8 +271,8 @@ async fn replay_error(events: &[Event]) -> String {
 async fn replay_stops_at_an_interrupted_tool_without_running_it() {
     let (bot, events) = cut_off_tool().await;
     assert_eq!(bot.ran(), 1);
-    // the skill call and the tool it was running inside it
-    assert_eq!(marlene::unknown_outcomes(&events).len(), 2);
+    // only the tool: the skill call above it is open because the tool is
+    assert_eq!(marlene::unknown_outcomes(&events).len(), 1);
     let message = replay_error(&events).await;
     assert!(
         message.contains("outcome unknown") && message.contains("`work`"),
@@ -305,8 +311,15 @@ async fn replay_refuses_a_log_that_was_cut_short() {
             .await
             .contains("no allowed or denied")
     );
+    // a crash right after the last tool of the skill started
+    let tool = events
+        .iter()
+        .rposition(
+            |e| matches!(&e.kind, EventKind::ToolStarted { id } if id.matches('.').count() == 2),
+        )
+        .expect("inner tool");
     assert!(
-        replay_error(&cut("tool_started"))
+        replay_error(&events[..=tool])
             .await
             .contains("outcome unknown")
     );
@@ -317,9 +330,12 @@ async fn replay_refuses_a_log_that_was_cut_short() {
     assert!(replay_error(&[]).await.contains("no run"));
 }
 
-async fn show(bot: &Bot, path: &Path) -> String {
+async fn show(_: &Bot, path: &Path) -> String {
     let args = ["show".to_string(), path.display().to_string()];
-    cli::execute(bot, &AllowDeclared, &args, Path::new("."))
+    let build = |_: &marlene::Profile| -> Result<Box<dyn marlene::Agent>, Error> {
+        Err(Error::Config("show builds no agent".into()))
+    };
+    cli::execute(&build, &AllowDeclared, &args, Path::new("."))
         .await
         .expect("show")
 }
@@ -344,9 +360,10 @@ async fn show_marks_an_unknown_outcome_and_survives_a_crash_cut_log() {
     let shown = show(&bot, &path).await;
     let started = shown
         .lines()
-        .find(|l| l.contains("started 1"))
-        .expect("started line");
-    assert!(started.contains("outcome unknown"), "{shown}");
+        .find(|l| l.contains("outcome unknown"))
+        .expect("a line marked unknown");
+    assert!(started.contains("started 1.2.1"), "the tool: {shown}");
+    assert_eq!(shown.matches("outcome unknown").count(), 1, "{shown}");
     assert!(
         !shown.contains("interrupted"),
         "this log ends with an error event: {shown}"
@@ -357,7 +374,7 @@ async fn show_marks_an_unknown_outcome_and_survives_a_crash_cut_log() {
     let lines: Vec<_> = full.lines().collect();
     let keep = lines
         .iter()
-        .position(|l| l.contains("tool_started"))
+        .rposition(|l| l.contains("tool_started"))
         .expect("started")
         + 1;
     let half = &lines[keep][..lines[keep].len() / 2];

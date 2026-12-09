@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use marlene::mock::{self, MockModel};
 use marlene::{
-    Agent, AllowDeclared, Decision, Error, Event, EventKind, Limits, LogSink, Model, ModelError,
+    AllowDeclared, Decision, Error, Event, EventKind, Limits, LogSink, Model, ModelError,
     ModelRequest, ModelResponse, Policy, PolicyError, Skill, SkillCtx, Tool, ToolError, ToolSpec,
-    ToolUse, replay, run,
+    ToolUse, replay,
 };
+mod common;
+use common::run;
 use serde_json::{Value, json};
 
 /// A tool that takes `.0` to answer.
@@ -55,7 +57,7 @@ impl Skill for Pack {
 /// An agent whose `slow` tool takes the given time.
 struct Bot(Duration);
 
-impl Agent for Bot {
+impl common::Pack for Bot {
     fn name(&self) -> &str {
         "bot"
     }
@@ -71,6 +73,7 @@ const QUICK: Duration = Duration::from_millis(1);
 const FOREVER: Duration = Duration::from_secs(3600);
 
 /// A model that answers after a delay.
+#[derive(Clone)]
 struct SlowModel(Duration, MockModel);
 
 #[async_trait]
@@ -187,8 +190,21 @@ async fn over_the_token_limit_no_tool_and_no_model_call_starts() {
     assert_eq!(model.call_count(), 1);
     assert_eq!(
         log.types(),
-        ["start", "model_request", "model_reply", "error"],
-        "the proposed call is in the reply, but no tool_call or tool_started follows"
+        [
+            "start",
+            "tool_call",
+            "allowed",
+            "tool_started",
+            "model_request",
+            "tool_call",
+            "allowed",
+            "tool_started",
+            "tool_result",
+            "model_reply",
+            "tool_result",
+            "error"
+        ],
+        "the proposed call is in the reply, but no call to the skill follows"
     );
 }
 
@@ -244,7 +260,21 @@ async fn the_deadline_cuts_off_a_model_call() {
     .expect_err("time");
     assert!(matches!(error, Error::TimeLimit(d) if d == Duration::from_millis(50)));
     assert!(began.elapsed() < Duration::from_secs(5));
-    assert_eq!(log.types(), ["start", "model_request", "error"]);
+    // The cut-off model call (and the root above it) never got a result.
+    assert_eq!(
+        log.types(),
+        [
+            "start",
+            "tool_call",
+            "allowed",
+            "tool_started",
+            "model_request",
+            "tool_call",
+            "allowed",
+            "tool_started",
+            "error"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -269,7 +299,8 @@ async fn the_deadline_cuts_off_a_running_tool_which_stays_unknown() {
         types.ends_with(&["tool_started".into(), "error".into()]),
         "{types:?}"
     );
-    assert!(!types.contains(&"tool_result".to_string()));
+    // Only the skill call above the cut-off tool ends, with an error result.
+    assert_eq!(types.iter().filter(|t| *t == "tool_result").count(), 1);
     let last = log.events().pop().expect("event");
     assert!(matches!(last.kind, EventKind::Error { message } if message.contains("time limit")));
 }

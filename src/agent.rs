@@ -3,44 +3,31 @@
 
 //! The [`Agent`] trait and the run loop.
 
-use std::collections::BTreeMap;
-use std::time::Instant;
+use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
-use crate::limits::{Limits, Timer, within};
+use crate::limits::{Limits, Timer};
 use crate::log::{Emitter, EventKind, LogSink};
-use crate::message::{ContentBlock, Message, Role};
-use crate::model::{InferenceConfig, Model, ModelRequest, Usage};
+use crate::message::ToolUse;
+use crate::model::Usage;
 use crate::policy::Policy;
-use crate::skill::{Skill, SkillCtx, govern};
-use crate::tool::{Tool, ToolError, ToolSpec};
+use crate::skill::{RunState, Skill, SkillCtx, check_tree, govern};
 
-/// An agent: name, instructions, skills and (for the CLI) its models.
+/// An agent: a name and one root skill. Everything it does, calling a model,
+/// calling another agent, running a task, is a skill below the root.
 /// Downstream projects implement it.
 pub trait Agent: Send + Sync {
     /// Agent name.
     fn name(&self) -> &str;
-    /// System instructions.
-    fn instructions(&self) -> &str;
-    /// Skills (may be empty).
-    fn skills(&self) -> Vec<Box<dyn Skill>>;
-    /// Build the model a profile asks for: `name` is the profile's `[model] provider` and
-    /// `settings` are its other `[model]` keys. An agent may define one or several models.
-    /// Not needed for [`run`], which takes the model as an argument; the CLI calls it.
-    /// The default defines none, so the profile's choice is an error.
-    fn model(&self, name: &str, settings: &toml::Table) -> Result<Box<dyn Model>> {
-        let _ = settings;
-        Err(Error::Config(format!(
-            "agent `{}` defines no model `{name}`",
-            self.name()
-        )))
-    }
+    /// The root skill. [`run`] calls it with `{"input": <text>}`. To use this
+    /// agent inside another, list its root skill among the other's sub-skills.
+    fn skill(&self) -> Box<dyn Skill>;
 }
 
 /// The outcome of a finished run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunResult {
-    /// The model's final text.
+    /// The root skill's result (its text if a string, else its JSON).
     pub output: String,
     /// Model calls made.
     pub steps: usize,
@@ -48,20 +35,22 @@ pub struct RunResult {
     pub usage: Usage,
 }
 
-/// Run `agent` on `input`: call the model, run the tools it picks, repeat.
-/// Only tools the agent declares can run, and `policy` is asked before each
-/// call. Every step goes to `sinks`. Fails with [`Error::StepLimit`] if it needs more
-/// than `limits.max_steps` model calls, and with [`Error::TokenLimit`] or
-/// [`Error::TimeLimit`] when those limits are hit (see [`Limits`]).
+/// Run `agent` on `input`: call its root skill (id `1`) with `{"input": input}`.
+/// Every call below it is governed: only tools and sub-skills a skill declares
+/// can run, and `policy` is asked before each call. Every step goes to `sinks`.
+/// The output is the root skill's result (its text if a string, else its JSON).
+/// Fails with [`Error::StepLimit`] if the run needs more than `limits.max_steps`
+/// model calls ([`SkillCtx::converse`](crate::SkillCtx::converse)), and with
+/// [`Error::TokenLimit`] or [`Error::TimeLimit`] when those limits are hit (see
+/// [`Limits`]); [`Error::Skill`] if the root skill fails or is denied.
 pub async fn run(
     agent: &dyn Agent,
     input: &str,
-    model: &dyn Model,
     policy: &dyn Policy,
     sinks: &[&dyn LogSink],
     limits: &Limits,
 ) -> Result<RunResult> {
-    run_with(agent, input, model, policy, &Emitter::new(sinks), limits).await
+    run_with(agent, input, policy, &Emitter::new(sinks), limits).await
 }
 
 /// Like [`run`], with an [`Emitter`] you made, so events emitted before the run
@@ -69,12 +58,11 @@ pub async fn run(
 pub async fn run_with(
     agent: &dyn Agent,
     input: &str,
-    model: &dyn Model,
     policy: &dyn Policy,
     out: &Emitter<'_>,
     limits: &Limits,
 ) -> Result<RunResult> {
-    run_clocked(agent, input, model, policy, out, limits, true).await
+    run_clocked(agent, input, policy, out, limits, true).await
 }
 
 /// [`run_with`], optionally without enforcing the time limit (replay, which
@@ -82,7 +70,6 @@ pub async fn run_with(
 pub(crate) async fn run_clocked(
     agent: &dyn Agent,
     input: &str,
-    model: &dyn Model,
     policy: &dyn Policy,
     out: &Emitter<'_>,
     limits: &Limits,
@@ -97,7 +84,7 @@ pub(crate) async fn run_clocked(
             limits: limits.clone(),
         },
     )?;
-    match run_loop(agent, input, model, policy, out, limits, clock).await {
+    match run_root(agent, input, policy, out, limits, clock).await {
         Ok(r) => {
             out.emit(
                 0,
@@ -121,130 +108,56 @@ pub(crate) async fn run_clocked(
     }
 }
 
-/// One skill's tools by name: its allowlist.
-type Tools = BTreeMap<String, Box<dyn Tool>>;
-
-fn millis(since: Instant) -> u64 {
-    since.elapsed().as_millis() as u64
-}
-
-async fn run_loop(
+async fn run_root(
     agent: &dyn Agent,
     input: &str,
-    model: &dyn Model,
     policy: &dyn Policy,
     out: &Emitter<'_>,
     limits: &Limits,
     clock: bool,
 ) -> Result<RunResult> {
-    let skills = agent.skills();
-    let mut entries: BTreeMap<String, (&dyn Skill, Tools)> = BTreeMap::new();
-    for skill in &skills {
-        let mut tools = Tools::new();
-        for tool in skill.tools() {
-            let name = tool.spec().name;
-            if tools.insert(name.clone(), tool).is_some() {
-                return Err(Error::DuplicateTool(format!("{}/{name}", skill.name())));
-            }
-        }
-        if entries
-            .insert(skill.name().to_string(), (skill.as_ref(), tools))
-            .is_some()
-        {
-            return Err(Error::DuplicateTool(skill.name().to_string()));
-        }
-    }
-    // The model sees skills, not tools.
-    let specs: Vec<_> = entries
-        .values()
-        .map(|(s, _)| ToolSpec {
-            name: s.name().to_string(),
-            description: s.description().to_string(),
-            input_schema: s.input_schema(),
-        })
-        .collect();
-    let mut messages = vec![Message::user(input)];
-    let mut usage = Usage::default();
-
-    // One deadline for the whole run; the timer thread ends when `timer` drops.
+    let skill = agent.skill();
+    check_tree(skill.as_ref())?;
+    // One deadline for the whole run; the timer thread ends when the state drops.
     let timer = limits
         .max_time
         .filter(|_| clock)
         .map(Timer::start)
         .transpose()?;
-    let timer = timer.as_ref();
-    for step in 1..=limits.max_steps {
-        let request = ModelRequest {
-            system: agent.instructions().to_string(),
-            messages: messages.clone(),
-            tools: specs.clone(),
-            config: InferenceConfig::default(),
-        };
-        out.emit(
-            step,
-            EventKind::ModelRequest {
-                request: request.clone(),
-            },
-        )?;
-        let began = Instant::now();
-        let response = within(timer, model.converse(request)).await??;
-        out.emit(
-            step,
-            EventKind::ModelReply {
-                response: response.clone(),
-                duration_ms: millis(began),
-            },
-        )?;
-        usage += response.usage;
-        let calls: Vec<_> = response.message.tool_uses().into_iter().cloned().collect();
-        if calls.is_empty() {
-            return Ok(RunResult {
-                output: response.message.text(),
-                steps: step,
-                usage,
-            });
-        }
-        // Over the token limit: no more tools and no more model calls.
-        if let Some(limit) = limits.max_total_tokens
-            && usage.total_tokens() > limit
-        {
-            return Err(Error::TokenLimit {
-                used: usage.total_tokens(),
-                limit,
-            });
-        }
-        messages.push(response.message);
-        let mut results = Vec::new();
-        for call in calls {
-            let entry = entries.get(&call.name);
-            let ctx = entry.map(|(_, tools)| SkillCtx::new(tools, policy, out, step, &call.id));
-            let result = govern(
-                out,
-                step,
-                policy,
-                timer,
-                entry.is_some(),
-                "agent",
-                None,
-                &call,
-                |input| async {
-                    match (entry, &ctx) {
-                        (Some((skill, _)), Some(ctx)) => skill.run(input, ctx).await,
-                        _ => Err(ToolError::Failed("skill not found".into())),
-                    }
-                },
-            )
-            .await;
-            // A failed log sink inside the skill ends the run.
-            if let Some(e) = ctx.as_ref().and_then(SkillCtx::take_fatal) {
-                return Err(e);
-            }
-            results.push(ContentBlock::ToolResult(result?));
-        }
-        messages.push(Message {
-            role: Role::User,
-            content: results,
-        });
+    let state = RunState::new(policy, out, limits, timer);
+    let ctx = SkillCtx::new(&state, skill.as_ref(), ROOT_ID.into())?;
+    let call = ToolUse {
+        id: ROOT_ID.into(),
+        name: skill.name().into(),
+        input: json!({ "input": input }),
+    };
+    let result = govern(&state, true, "agent", None, &call, |input| {
+        skill.run(input, &ctx)
+    })
+    .await;
+    // A failure that ends the run (a limit, a failed log sink) comes first.
+    if let Some(e) = state.take_fatal() {
+        return Err(e);
     }
-    Err(Error::StepLimit(limits.max_steps))
+    let result = result?;
+    if result.is_error {
+        return Err(Error::Skill(
+            result
+                .content
+                .as_str()
+                .map_or_else(|| result.content.to_string(), String::from),
+        ));
+    }
+    let output = match result.content {
+        Value::String(text) => text,
+        other => other.to_string(),
+    };
+    Ok(RunResult {
+        output,
+        steps: state.steps(),
+        usage: state.usage(),
+    })
 }
+
+/// The id of the root skill call.
+const ROOT_ID: &str = "1";

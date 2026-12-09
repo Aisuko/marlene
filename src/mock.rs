@@ -26,6 +26,8 @@ use serde_json::Value;
 
 use crate::message::{ContentBlock, Message, Role, ToolUse};
 use crate::model::{Model, ModelError, ModelRequest, ModelResponse, StopReason, Usage};
+use crate::skill::{Skill, SkillCtx};
+use crate::tool::ToolError;
 
 type Handler = Box<dyn FnMut(&ModelRequest) -> Result<ModelResponse, ModelError> + Send>;
 
@@ -133,6 +135,47 @@ impl Model for MockModel {
 
     fn name(&self) -> &str {
         "mock"
+    }
+}
+
+/// A model skill around any [`Model`], for tests and examples. The core has no
+/// model skill of its own: a project writes one around its provider. Its input
+/// is a [`ModelRequest`] as JSON and its result a [`ModelResponse`] as JSON, so
+/// [`SkillCtx::converse`] can call it.
+pub struct ModelSkill<M> {
+    name: String,
+    model: M,
+}
+
+impl<M: Model> ModelSkill<M> {
+    /// A skill `name` that asks `model`.
+    pub fn new(name: impl Into<String>, model: M) -> Self {
+        Self {
+            name: name.into(),
+            model,
+        }
+    }
+}
+
+#[async_trait]
+impl<M: Model> Skill for ModelSkill<M> {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> &str {
+        "Ask the model for one turn"
+    }
+
+    async fn run(&self, input: Value, _: &SkillCtx<'_>) -> Result<Value, ToolError> {
+        let request: ModelRequest =
+            serde_json::from_value(input).map_err(|e| ToolError::InvalidInput(e.to_string()))?;
+        let response = self
+            .model
+            .converse(request)
+            .await
+            .map_err(|e| ToolError::Failed(e.to_string()))?;
+        serde_json::to_value(response).map_err(|e| ToolError::Failed(e.to_string()))
     }
 }
 

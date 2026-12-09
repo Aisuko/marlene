@@ -10,9 +10,11 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use marlene::mock::{self, MockModel};
 use marlene::{
-    Agent, AllowDeclared, Decision, Error, Event, EventKind, Limits, LogSink, Policy, PolicyError,
-    Skill, SkillCtx, Tool, ToolError, ToolSpec, ToolUse, replay, run,
+    AllowDeclared, Decision, Error, Event, EventKind, Limits, LogSink, Policy, PolicyError, Skill,
+    SkillCtx, Tool, ToolError, ToolSpec, ToolUse, replay,
 };
+mod common;
+use common::run;
 use serde_json::{Value, json};
 
 /// Counts how often the tool really ran.
@@ -63,7 +65,7 @@ impl Bot {
     }
 }
 
-impl Agent for Bot {
+impl common::Pack for Bot {
     fn name(&self) -> &str {
         "bot"
     }
@@ -75,7 +77,8 @@ impl Agent for Bot {
     }
 }
 
-/// Denies with a reason, errors, or allows; counts its own calls.
+/// Denies with a reason, errors, or allows the calls to `count` and `rm_rf`
+/// (the other calls, the root and the model skill, are allowed); counts those.
 struct Rule {
     mode: &'static str,
     asked: AtomicUsize,
@@ -92,7 +95,10 @@ impl Rule {
 
 #[async_trait]
 impl Policy for Rule {
-    async fn check(&self, _: &ToolUse) -> Result<Decision, PolicyError> {
+    async fn check(&self, call: &ToolUse) -> Result<Decision, PolicyError> {
+        if !matches!(call.name.as_str(), "count" | "rm_rf") {
+            return Ok(Decision::Allow);
+        }
         self.asked.fetch_add(1, Ordering::SeqCst);
         match self.mode {
             "deny" => Ok(Decision::Deny("not today".into())),
@@ -174,18 +180,30 @@ async fn an_allowed_call_is_logged_in_order() {
         log.types(),
         [
             "start",
+            "tool_call", // the root skill
+            "allowed",
+            "tool_started",
             "model_request",
+            "tool_call", // the model skill
+            "allowed",
+            "tool_started",
+            "tool_result",
             "model_reply",
+            "tool_call", // the skill the model picked
+            "allowed",
+            "tool_started",
+            "tool_call", // its call to its tool, nested
+            "allowed",
+            "tool_started",
+            "tool_result",
+            "tool_result",
+            "model_request",
             "tool_call",
             "allowed",
             "tool_started",
-            "tool_call", // the skill's own call to its tool, nested
-            "allowed",
-            "tool_started",
             "tool_result",
-            "tool_result",
-            "model_request",
             "model_reply",
+            "tool_result",
             "end"
         ]
     );
@@ -209,12 +227,24 @@ async fn a_denied_call_does_not_run_and_the_model_gets_one_reason() {
         log.types(),
         [
             "start",
+            "tool_call",
+            "allowed",
+            "tool_started",
             "model_request",
+            "tool_call",
+            "allowed",
+            "tool_started",
+            "tool_result",
             "model_reply",
             "tool_call",
-            "denied",
+            "denied", // the skill the model picked: nothing below it runs
             "model_request",
+            "tool_call",
+            "allowed",
+            "tool_started",
+            "tool_result",
             "model_reply",
+            "tool_result",
             "end"
         ]
     );
@@ -253,14 +283,21 @@ async fn an_undeclared_tool_is_denied_without_asking_the_policy() {
         .await
         .expect("run");
     assert_eq!(rule.asked.load(Ordering::SeqCst), 0);
-    assert!(!log.types().contains(&"tool_started".to_string()));
+    let rm = log.events().into_iter().find_map(|e| match e.kind {
+        EventKind::ToolCall { id, name, .. } if name == "rm_rf" => Some(id),
+        _ => None,
+    });
+    let rm = rm.expect("the call is logged");
+    assert!(!log.events().iter().any(
+        |e| matches!(&e.kind, EventKind::ToolStarted { id } | EventKind::Allowed { id } if *id == rm)
+    ));
     let reason = log.events().into_iter().find_map(|e| match e.kind {
         EventKind::Denied { reason, .. } => Some(reason),
         _ => None,
     });
     assert_eq!(
         reason.as_deref(),
-        Some("tool `rm_rf` is not declared by the agent")
+        Some("`rm_rf` is not declared by the skill")
     );
 }
 
