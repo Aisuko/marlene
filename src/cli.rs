@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The command line, called from a project's `main.rs`:
-//! `marlene::cli::main(&MyAgent, &MyPolicy).await`. agent; commands: `run`, `show`, `replay`.
+//! `marlene::cli::main(&build, &MyPolicy).await`, where `build` makes the agent from the
+//! [`Profile`] (see [`Profile::skill`]). Commands: `run`, `show`, `replay`.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -17,19 +18,24 @@ use crate::log::{
 use crate::policy::Policy;
 use crate::profile::Profile;
 use crate::replay::replay;
+use crate::skill::Skill;
 
-const USAGE: &str = "usage: [--profiles DIR] run [--profile NAME] [--model NAME] [--max-steps N] [--max-tokens N] [--max-seconds N] [--log-dir DIR] <input> | show <log> | replay <log>";
+const USAGE: &str = "usage: [--profiles DIR] run [--profile NAME] [--max-steps N] [--max-tokens N] [--max-seconds N] [--log-dir DIR] <input> | show <log> | replay <log>";
 
-/// Run the CLI for `agent` with the process arguments; profiles come from `profiles/` or
+/// Builds the agent for a run from the loaded profile: it reads the `[skill.<name>]`
+/// tables and fails with [`Error::Config`] when one is missing.
+pub type Build<'a> = dyn Fn(&Profile) -> Result<Box<dyn Agent>> + 'a;
+
+/// Run the CLI with the process arguments; profiles come from `profiles/` or
 /// `--profiles DIR`.
-pub async fn main(agent: &dyn Agent, policy: &dyn Policy) -> ExitCode {
+pub async fn main(build: &Build<'_>, policy: &dyn Policy) -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut dir = "profiles".to_string();
     if args.first().is_some_and(|a| a == "--profiles") && args.len() >= 2 {
         dir = args.remove(1);
         args.remove(0);
     }
-    match execute(agent, policy, &args, Path::new(&dir)).await {
+    match execute(build, policy, &args, Path::new(&dir)).await {
         Ok(text) => {
             if !text.is_empty() {
                 println!("{text}");
@@ -45,14 +51,14 @@ pub async fn main(agent: &dyn Agent, policy: &dyn Policy) -> ExitCode {
 
 /// Run one command; returns the text for stdout.
 pub async fn execute(
-    agent: &dyn Agent,
+    build: &Build<'_>,
     policy: &dyn Policy,
     args: &[String],
     profiles: &Path,
 ) -> Result<String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
-        ["run", rest @ ..] => run_cmd(agent, policy, profiles, rest).await,
+        ["run", rest @ ..] => run_cmd(build, policy, profiles, rest).await,
         ["show", path] => {
             let (events, cut) = read_log_partial(Path::new(path))
                 .map_err(|e| Error::Log(format!("{path}: {e}")))?;
@@ -86,7 +92,7 @@ pub(crate) fn log_path(profile: &Profile, agent: &dyn Agent) -> PathBuf {
 }
 
 async fn run_cmd(
-    agent: &dyn Agent,
+    build: &Build<'_>,
     policy: &dyn Policy,
     profiles: &Path,
     args: &[&str],
@@ -111,7 +117,9 @@ async fn run_cmd(
     }
     let mut profile = Profile::load(profiles, name)?;
     profile.override_with(&flags)?;
-    let model = profile.build_model(agent)?;
+    let agent = build(&profile)?;
+    let agent = &*agent;
+    check_settings(&profile, &*agent.skill())?;
     let path = log_path(&profile, agent);
     let file =
         JsonlSink::open(&path).map_err(|e| Error::Log(format!("{}: {e}", path.display())))?;
@@ -128,7 +136,25 @@ async fn run_cmd(
             settings: profile.redacted(),
         },
     )?;
-    let result = run_with(agent, input, &*model, policy, &out, &profile.limits()).await?;
+    let result = run_with(agent, input, policy, &out, &profile.limits()).await?;
     eprintln!("log: {}", path.display());
     Ok(result.output)
+}
+
+/// Every `[skill.<name>]` table must name a skill of the agent's tree.
+fn check_settings(profile: &Profile, root: &dyn Skill) -> Result<()> {
+    fn names<'a>(skill: &'a dyn Skill, into: &mut Vec<&'a str>) {
+        into.push(skill.name());
+        for sub in skill.skills() {
+            names(sub, into);
+        }
+    }
+    let mut known = Vec::new();
+    names(root, &mut known);
+    match profile.skill.keys().find(|k| !known.contains(&k.as_str())) {
+        Some(unknown) => Err(Error::Config(format!(
+            "the profile has [skill.{unknown}] but the agent has no skill `{unknown}`"
+        ))),
+        None => Ok(()),
+    }
 }

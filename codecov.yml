@@ -8,6 +8,6 @@ coverage:
       default:
         informational: true
 
-# Pull request comment: coverage chart, then the coverage table.
+# Pull request comment: sunburst chart, then the diff.
 comment:
-  layout: "reach, sunburst, diff, files"
+  layout: "sunburst, diff"

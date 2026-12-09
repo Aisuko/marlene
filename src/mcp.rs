@@ -8,7 +8,7 @@
 //! [`Skill`](crate::Skill) like any other and the same governance applies: the
 //! skill's allowlist, the [`Policy`](crate::Policy), the limits and the events.
 //!
-//! Connecting is async and [`Agent::skills`](crate::Agent::skills) is not, so
+//! Connecting is async and [`Agent::skill`](crate::Agent::skill) is not, so
 //! connect first, then build the agent with the tools:
 //!
 //! ```no_run

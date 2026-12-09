@@ -116,9 +116,6 @@ pub enum ModelError {
     /// The provider's response could not be understood.
     #[error("invalid model response: {0}")]
     InvalidResponse(String),
-    /// A failure repeated from a log during replay (original message).
-    #[error("{0}")]
-    Replayed(String),
     /// A scripted test model ran out of responses.
     #[error("mock model has no scripted response left (call {call})")]
     ScriptExhausted {

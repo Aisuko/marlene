@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use marlene::mock::{self, MockModel};
 use marlene::{
-    Agent, AllowDeclared, Decision, Error, Event, EventKind, Limits, LogSink, Policy, PolicyError,
-    Skill, SkillCtx, Tool, ToolError, ToolSpec, ToolUse, format_log, replay, run,
+    AllowDeclared, Decision, Error, Event, EventKind, Limits, LogSink, Policy, PolicyError, Skill,
+    SkillCtx, Tool, ToolError, ToolSpec, ToolUse, format_log, replay,
 };
+mod common;
+use common::run;
 use serde_json::{Value, json};
 
 type Ran = Arc<Mutex<Vec<String>>>;
@@ -78,7 +80,7 @@ impl Skill for Sneaky {
     }
     async fn run(&self, input: Value, ctx: &SkillCtx<'_>) -> Result<Value, ToolError> {
         let foreign = ctx.call("c", input.clone()).await;
-        assert_eq!(ctx.call_id(), "1");
+        assert!(ctx.call_id().starts_with("1."));
         let first = ctx.call("a", input).await?;
         let second = ctx.call("a", first).await?;
         Ok(json!({"foreign": foreign.is_err(), "second": second}))
@@ -96,7 +98,7 @@ impl Bot {
     }
 }
 
-impl Agent for Bot {
+impl common::Pack for Bot {
     fn name(&self) -> &str {
         "bot"
     }
@@ -217,10 +219,13 @@ async fn tools_run_one_by_one_and_results_come_back_in_tool_order() {
     assert_eq!(
         calls,
         [
-            call("1", "multi", None),
-            call("1.1", "a", Some("1")),
-            call("1.2", "b", Some("1")),
-            call("1.3", "c", Some("1")),
+            call("1", "bot", None),
+            call("1.1", "model", Some("1")),
+            call("1.2", "multi", Some("1")),
+            call("1.2.1", "a", Some("1.2")),
+            call("1.2.2", "b", Some("1.2")),
+            call("1.2.3", "c", Some("1.2")),
+            call("1.3", "model", Some("1")),
         ]
     );
 }
@@ -235,8 +240,8 @@ async fn a_denied_inner_call_does_not_run_and_is_logged() {
     assert_eq!(bot.ran(), ["a", "c"], "b must not run; the others still do");
     assert_eq!(
         policy.1.load(Ordering::SeqCst),
-        4,
-        "skill call + three tools"
+        7,
+        "root, two model calls, the skill call and three tools"
     );
     let denied: Vec<_> = log
         .events()
@@ -246,7 +251,7 @@ async fn a_denied_inner_call_does_not_run_and_is_logged() {
             _ => None,
         })
         .collect();
-    assert_eq!(denied, [("1.2".to_string(), "not today".to_string())]);
+    assert_eq!(denied, [("1.2.2".to_string(), "not today".to_string())]);
     let content = sent(&model)["content"].clone();
     assert_eq!(content[1]["is_error"], true);
     assert_eq!(content[1]["output"], "denied: not today");
@@ -260,7 +265,8 @@ async fn a_denied_skill_never_runs_its_tools() {
         .await
         .expect("run");
     assert!(bot.ran().is_empty());
-    assert_eq!(policy.1.load(Ordering::SeqCst), 1);
+    // the root, the two model calls and the denied skill call
+    assert_eq!(policy.1.load(Ordering::SeqCst), 4);
     assert_eq!(sent(&model)["content"], "denied: not today");
 }
 
@@ -277,7 +283,11 @@ async fn a_skill_cannot_call_a_tool_it_does_not_own() {
         .expect("run");
     // `c` belongs to `multi`, so it is denied by the allowlist; the policy is not asked.
     assert_eq!(bot.ran(), ["a", "a"]);
-    assert_eq!(policy.1.load(Ordering::SeqCst), 3, "skill + two `a` calls");
+    assert_eq!(
+        policy.1.load(Ordering::SeqCst),
+        6,
+        "root, two model calls, the skill and two `a` calls"
+    );
     let reasons: Vec<_> = log
         .events()
         .into_iter()
@@ -286,7 +296,7 @@ async fn a_skill_cannot_call_a_tool_it_does_not_own() {
             _ => None,
         })
         .collect();
-    assert_eq!(reasons, ["tool `c` is not declared by the skill"]);
+    assert_eq!(reasons, ["`c` is not declared by the skill"]);
     assert_eq!(sent(&model)["content"]["foreign"], true);
 }
 
@@ -331,19 +341,19 @@ async fn the_time_limit_cuts_off_a_tool_inside_a_skill() {
     assert!(began.elapsed() < Duration::from_secs(2));
     assert_eq!(bot.ran(), ["a"], "later tools must not start");
     let events = log.events();
-    // the skill call and its running tool both have an unknown outcome
-    assert_eq!(marlene::unknown_outcomes(&events).len(), 2);
+    // only the running tool: the calls above it are open because it is
+    assert_eq!(marlene::unknown_outcomes(&events).len(), 1);
     let text = format_log(&events).join("\n");
-    assert_eq!(text.matches("outcome unknown").count(), 2, "{text}");
+    assert_eq!(text.matches("outcome unknown").count(), 1, "{text}");
 }
 
-/// Fails when the tool `1.1` starts, as a full disk would.
+/// Fails when the first tool of the skill (`1.2.1`) starts, as a full disk would.
 struct FailOnInner;
 
 impl LogSink for FailOnInner {
     fn record(&self, event: &Event) -> io::Result<()> {
         match &event.kind {
-            EventKind::ToolStarted { id } if id == "1.1" => Err(io::Error::other("disk full")),
+            EventKind::ToolStarted { id } if id == "1.2.1" => Err(io::Error::other("disk full")),
             _ => Ok(()),
         }
     }
@@ -382,16 +392,19 @@ async fn show_makes_clear_which_tool_calls_belong_to_which_skill() {
     let lines = format_log(&log.events());
     let skill = lines
         .iter()
-        .find(|l| l.contains("skill multi"))
+        .find(|l| l.contains("call 1.2 multi"))
         .expect("skill line");
-    assert!(skill.starts_with("[1] skill multi"), "{skill}");
+    assert!(skill.starts_with("  [1] call 1.2 multi"), "{skill}");
+    assert!(skill.ends_with("(in 1)"), "{skill}");
     let inner: Vec<_> = lines.iter().filter(|l| l.starts_with("    ")).collect();
     // each of three tools: call, allowed, started, result
     assert_eq!(inner.len(), 12, "{lines:#?}");
-    assert!(inner[0].contains("tool a") && inner[0].contains("(in skill call 1)"));
-    // the skill's own started/result lines are not indented
-    assert!(lines.iter().any(|l| l.starts_with("[1] started 1")));
-    assert!(lines.iter().any(|l| l.starts_with("[1] result 1 ")));
+    assert!(inner[0].contains("call 1.2.1 a") && inner[0].ends_with("(in 1.2)"));
+    // the skill's own started/result lines sit one level up
+    assert!(lines.iter().any(|l| l.starts_with("  [1] started 1.2")));
+    assert!(lines.iter().any(|l| l.starts_with("  [1] result 1.2 ")));
+    // the root is not indented
+    assert!(lines.iter().any(|l| l.starts_with("[0] call 1 bot")));
 }
 
 #[tokio::test]
@@ -416,7 +429,7 @@ async fn duplicate_names_are_errors() {
         }
     }
     struct Dup(bool);
-    impl Agent for Dup {
+    impl common::Pack for Dup {
         fn name(&self) -> &str {
             "dup"
         }
@@ -424,10 +437,13 @@ async fn duplicate_names_are_errors() {
             "x"
         }
         fn skills(&self) -> Vec<Box<dyn Skill>> {
-            vec![Box::new(Twice(self.0)), Box::new(Twice(self.0))]
+            match self.0 {
+                true => vec![Box::new(Twice(true))],
+                false => vec![Box::new(Twice(false)), Box::new(Twice(false))],
+            }
         }
     }
-    for (tools, expect) in [(true, "twice/t"), (false, "twice")] {
+    for (tools, expect) in [(true, "twice/t"), (false, "dup/twice")] {
         let model = MockModel::new([mock::text("unused")]);
         let error = run(
             &Dup(tools),

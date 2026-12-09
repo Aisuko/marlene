@@ -3,25 +3,14 @@
 
 //! Run settings read from `profiles/<name>.toml`. Keys only in `*_local` profiles.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent::Agent;
 use crate::error::{Error, Result};
 use crate::limits::Limits;
-use crate::model::Model;
-
-/// Which of the agent's models to use: its name plus settings the core never reads.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ModelSettings {
-    /// Model name; the agent's [`Agent::model`] decides what it means.
-    pub provider: String,
-    /// Every other key under `[model]`.
-    #[serde(flatten)]
-    pub settings: toml::Table,
-}
 
 /// Where logs go.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,12 +41,14 @@ impl Default for LogSettings {
     }
 }
 
-/// Settings for one run: model and log.
+/// Settings for one run: skill settings, log and limits.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
-    /// Model settings.
-    pub model: ModelSettings,
+    /// Free-form settings per skill: the `[skill.<name>]` tables. The core never
+    /// reads them; the project's `build` function does (see [`Profile::skill`]).
+    #[serde(default)]
+    pub skill: BTreeMap<String, toml::Table>,
     /// Log settings.
     #[serde(default)]
     pub log: LogSettings,
@@ -108,7 +99,11 @@ impl Profile {
             .limits()
             .validate()
             .map_err(|e| Error::Config(format!("profile `{name}`: {e}")))?;
-        if let Some(key) = profile.model.settings.keys().find(|k| is_secret(k))
+        if let Some(key) = profile
+            .skill
+            .values()
+            .flat_map(toml::Table::keys)
+            .find(|k| is_secret(k))
             && !is_local(name)
         {
             return Err(Error::Config(format!(
@@ -127,7 +122,6 @@ impl Profile {
                     .map_err(|_| Error::Config(format!("{flag}: `{value}` is not a number")))
             };
             match *flag {
-                "--model" => self.model.provider = (*value).into(),
                 "--max-steps" => self.max_steps = num()? as usize,
                 "--max-tokens" => self.max_total_tokens = Some(num()?),
                 "--max-seconds" => self.max_seconds = Some(num()?),
@@ -152,7 +146,7 @@ impl Profile {
     /// This profile as JSON with secret-like settings hidden, for logs.
     pub fn redacted(&self) -> serde_json::Value {
         let mut copy = self.clone();
-        for (k, v) in copy.model.settings.iter_mut() {
+        for (k, v) in copy.skill.values_mut().flat_map(toml::Table::iter_mut) {
             if is_secret(k) {
                 *v = "***".into();
             }
@@ -160,8 +154,11 @@ impl Profile {
         serde_json::to_value(copy).unwrap_or_default()
     }
 
-    /// Build the model this profile names, from `agent`'s models.
-    pub fn build_model(&self, agent: &dyn Agent) -> Result<Box<dyn Model>> {
-        agent.model(&self.model.provider, &self.model.settings)
+    /// The settings table `[skill.<name>]`; a clear [`Error::Config`] if the
+    /// profile has none.
+    pub fn skill(&self, name: &str) -> Result<&toml::Table> {
+        self.skill
+            .get(name)
+            .ok_or_else(|| Error::Config(format!("the profile has no [skill.{name}] table")))
     }
 }

@@ -5,32 +5,29 @@
 
 use std::path::{Path, PathBuf};
 
-use marlene::mock::{self, MockModel};
-use marlene::{Agent, AllowDeclared, Error, Model, Skill, cli};
+use marlene::mock::{self, MockModel, ModelSkill};
+use marlene::{Agent, AllowDeclared, Error, LlmLoop, Profile, Skill, cli};
 
-struct Plain;
+/// An agent whose root skill is an `LlmLoop` over a mock model that always
+/// answers `reply`.
+struct Plain(String);
 
 impl Agent for Plain {
     fn name(&self) -> &str {
         "plain"
     }
-    fn instructions(&self) -> &str {
-        "x"
+    fn skill(&self) -> Box<dyn Skill> {
+        let reply = self.0.clone();
+        let model = MockModel::with_handler(move |_| Ok(mock::text(reply.clone())));
+        Box::new(LlmLoop::new("plain", "x", "model").skill(ModelSkill::new("model", model)))
     }
-    fn skills(&self) -> Vec<Box<dyn Skill>> {
-        vec![]
-    }
-    /// Two models: `mock` answers with the profile's `reply`, `loud` always shouts.
-    fn model(&self, name: &str, settings: &toml::Table) -> Result<Box<dyn Model>, Error> {
-        let reply = match name {
-            "mock" => settings["reply"].as_str().unwrap_or("ok").to_string(),
-            "loud" => "HEY".to_string(),
-            other => return Err(Error::Config(format!("unknown provider `{other}`"))),
-        };
-        Ok(Box::new(MockModel::with_handler(move |_| {
-            Ok(mock::text(reply.clone()))
-        })))
-    }
+}
+
+/// The model skill is configured by `[skill.model]`: `reply` (default `ok`).
+fn build(profile: &Profile) -> Result<Box<dyn Agent>, Error> {
+    let settings = profile.skill("model")?;
+    let reply = settings.get("reply").and_then(|r| r.as_str());
+    Ok(Box::new(Plain(reply.unwrap_or("ok").to_string())))
 }
 
 fn dir(tag: &str, profiles: &[(&str, &str)]) -> PathBuf {
@@ -48,7 +45,7 @@ fn args(a: &[&str]) -> Vec<String> {
 }
 
 async fn err(d: &Path, a: &[&str]) -> String {
-    match cli::execute(&Plain, &AllowDeclared, &args(a), &d.join("profiles")).await {
+    match cli::execute(&build, &AllowDeclared, &args(a), &d.join("profiles")).await {
         Err(e) => e.to_string(),
         Ok(t) => panic!("expected an error, got {t}"),
     }
@@ -56,7 +53,7 @@ async fn err(d: &Path, a: &[&str]) -> String {
 
 fn profile(d: &Path, extra: &str) -> String {
     format!(
-        "[model]\nprovider = \"mock\"\nreply = \"hello\"\n[log]\ndir = {:?}\nprint = false\n{extra}",
+        "[skill.model]\nreply = \"hello\"\n[log]\ndir = {:?}\nprint = false\n{extra}",
         d.join("logs")
     )
 }
@@ -67,7 +64,7 @@ async fn run_show_and_replay() {
     std::fs::write(d.join("profiles/default.toml"), profile(&d, "")).expect("write");
     let p = d.join("profiles");
 
-    let out = cli::execute(&Plain, &AllowDeclared, &args(&["run", "hi"]), &p)
+    let out = cli::execute(&build, &AllowDeclared, &args(&["run", "hi"]), &p)
         .await
         .expect("run");
     assert_eq!(out, "hello");
@@ -87,11 +84,11 @@ async fn run_show_and_replay() {
             .all(|(i, e)| e.seq == i as u64 + 1 && e.run_id == events[0].run_id)
     );
     let log = log.to_str().expect("utf8");
-    let shown = cli::execute(&Plain, &AllowDeclared, &args(&["show", log]), &p)
+    let shown = cli::execute(&build, &AllowDeclared, &args(&["show", log]), &p)
         .await
         .expect("show");
     assert!(shown.contains("profile default") && shown.contains("done: 1 steps"));
-    let again = cli::execute(&Plain, &AllowDeclared, &args(&["replay", log]), &p)
+    let again = cli::execute(&build, &AllowDeclared, &args(&["replay", log]), &p)
         .await
         .expect("replay");
     assert_eq!(again, "hello");
@@ -102,8 +99,8 @@ fn max_steps_defaults_to_20_and_can_be_set() {
     let d = dir(
         "steps",
         &[
-            ("a", "[model]\nprovider = \"mock\"\n"),
-            ("b", "max_steps = 3\n[model]\nprovider = \"mock\"\n"),
+            ("a", "[skill.model]\n"),
+            ("b", "max_steps = 3\n[skill.model]\n"),
         ],
     );
     let load = |n| marlene::Profile::load(&d.join("profiles"), Some(n)).expect("load");
@@ -116,19 +113,13 @@ fn token_and_time_limits_are_optional_and_zero_is_an_error() {
     let d = dir(
         "limits",
         &[
-            ("none", "[model]\nprovider = \"mock\"\n"),
+            ("none", "[skill.model]\n"),
             (
                 "both",
-                "max_total_tokens = 500\nmax_seconds = 30\n[model]\nprovider = \"mock\"\n",
+                "max_total_tokens = 500\nmax_seconds = 30\n[skill.model]\n",
             ),
-            (
-                "zero_tokens",
-                "max_total_tokens = 0\n[model]\nprovider = \"mock\"\n",
-            ),
-            (
-                "zero_seconds",
-                "max_seconds = 0\n[model]\nprovider = \"mock\"\n",
-            ),
+            ("zero_tokens", "max_total_tokens = 0\n[skill.model]\n"),
+            ("zero_seconds", "max_seconds = 0\n[skill.model]\n"),
         ],
     );
     let load = |n| marlene::Profile::load(&d.join("profiles"), Some(n));
@@ -160,11 +151,11 @@ async fn bad_profiles_fail_clearly() {
     let d = dir(
         "bad",
         &[
-            ("unknown_key", "[model]\nprovider = \"mock\"\n[bogus]\n"),
-            ("unknown_provider", "[model]\nprovider = \"nope\"\n"),
+            ("unknown_key", "[skill.model]\n[bogus]\n"),
+            ("unknown_skill", "[skill.model]\n[skill.nope]\n"),
             ("no_model", "[log]\nprint = false\n"),
-            ("zero", "max_steps = 0\n[model]\nprovider = \"mock\"\n"),
-            ("top", "extra = 1\n[model]\nprovider = \"mock\"\n"),
+            ("zero", "max_steps = 0\n[skill.model]\n"),
+            ("top", "extra = 1\n[skill.model]\n"),
         ],
     );
     assert!(err(&d, &["run", "hi"]).await.contains("default"));
@@ -184,14 +175,14 @@ async fn bad_profiles_fail_clearly() {
             .contains("bogus")
     );
     assert!(
-        err(&d, &["run", "--profile", "unknown_provider", "hi"])
+        err(&d, &["run", "--profile", "unknown_skill", "hi"])
             .await
-            .contains("nope")
+            .contains("no skill `nope`")
     );
     assert!(
         err(&d, &["run", "--profile", "no_model", "hi"])
             .await
-            .contains("model")
+            .contains("no [skill.model]")
     );
     assert!(
         err(&d, &["run", "--profile", "top", "hi"])
@@ -213,10 +204,7 @@ async fn bad_profiles_fail_clearly() {
 
 #[test]
 fn profile_never_holds_keys() {
-    let d = dir(
-        "keys",
-        &[("k", "[model]\nprovider = \"mock\"\napi_key = \"secret\"\n")],
-    );
+    let d = dir("keys", &[("k", "[skill.model]\napi_key = \"secret\"\n")]);
     let error = marlene::Profile::load(&d.join("profiles"), Some("k")).expect_err("key");
     assert!(error.to_string().contains("api_key"));
 }
@@ -225,13 +213,13 @@ fn profile_never_holds_keys() {
 fn local_profile_may_hold_keys_but_logs_hide_them() {
     let d = dir(
         "local",
-        &[(
-            "k_local",
-            "[model]\nprovider = \"mock\"\napi_key = \"s3cret\"\n",
-        )],
+        &[("k_local", "[skill.model]\napi_key = \"s3cret\"\n")],
     );
     let p = marlene::Profile::load(&d.join("profiles"), Some("k_local")).expect("local");
-    assert_eq!(p.model.settings["api_key"].as_str(), Some("s3cret"));
+    assert_eq!(
+        p.skill("model").expect("table")["api_key"].as_str(),
+        Some("s3cret")
+    );
     assert!(!p.redacted().to_string().contains("s3cret"));
 }
 
@@ -270,8 +258,6 @@ async fn launch_flags_override_the_profile_and_are_logged() {
     let other = d.join("other");
     let a = args(&[
         "run",
-        "--model",
-        "loud",
         "--max-steps",
         "3",
         "--max-tokens",
@@ -281,10 +267,10 @@ async fn launch_flags_override_the_profile_and_are_logged() {
         "hi",
     ]);
     assert_eq!(
-        cli::execute(&Plain, &AllowDeclared, &a, &p)
+        cli::execute(&build, &AllowDeclared, &a, &p)
             .await
             .expect("run"),
-        "HEY"
+        "hello"
     );
     let log = std::fs::read_dir(&other)
         .expect("logs")
@@ -295,7 +281,7 @@ async fn launch_flags_override_the_profile_and_are_logged() {
     let marlene::EventKind::Profile { settings, .. } = &events[0].kind else {
         panic!("first event is the profile");
     };
-    assert_eq!(settings["model"]["provider"], "loud");
+    assert_eq!(settings["skill"]["model"]["reply"], "hello");
     assert_eq!(settings["max_steps"], 3);
     assert_eq!(settings["max_total_tokens"], 1000);
 
@@ -304,7 +290,7 @@ async fn launch_flags_override_the_profile_and_are_logged() {
         (["--max-seconds", "x"], "not a number"),
     ] {
         let a = args(&["run", bad[0], bad[1], "hi"]);
-        let e = cli::execute(&Plain, &AllowDeclared, &a, &p)
+        let e = cli::execute(&build, &AllowDeclared, &a, &p)
             .await
             .expect_err("bad");
         assert!(e.to_string().contains(want), "{bad:?}: {e}");
@@ -312,14 +298,14 @@ async fn launch_flags_override_the_profile_and_are_logged() {
 }
 
 #[tokio::test]
-async fn the_profile_picks_one_of_the_models_the_agent_defines() {
+async fn the_profile_configures_the_model_skill() {
     let d = dir("models", &[]);
     let p = d.join("profiles");
     let run = |name: &'static str| {
         let p = p.clone();
         async move {
             cli::execute(
-                &Plain,
+                &build,
                 &AllowDeclared,
                 &args(&["run", "--profile", name, "hi"]),
                 &p,
@@ -329,40 +315,15 @@ async fn the_profile_picks_one_of_the_models_the_agent_defines() {
     };
     std::fs::write(p.join("a.toml"), profile(&d, "")).expect("write");
     assert_eq!(run("a").await.expect("run"), "hello");
-    let loud = profile(&d, "").replace("provider = \"mock\"", "provider = \"loud\"");
+    let loud = profile(&d, "").replace("hello", "HEY");
     std::fs::write(p.join("b.toml"), loud).expect("write");
     assert_eq!(run("b").await.expect("run"), "HEY");
-    let nope = profile(&d, "").replace("provider = \"mock\"", "provider = \"nope\"");
-    std::fs::write(p.join("c.toml"), nope).expect("write");
-    let e = run("c").await.expect_err("unknown model").to_string();
-    assert!(e.contains("nope"), "{e}");
-}
-
-struct NoModels;
-
-impl Agent for NoModels {
-    fn name(&self) -> &str {
-        "bare"
-    }
-    fn instructions(&self) -> &str {
-        "z"
-    }
-    fn skills(&self) -> Vec<Box<dyn Skill>> {
-        vec![]
-    }
-}
-
-#[tokio::test]
-async fn an_agent_that_defines_no_model_says_so() {
-    let d = dir("nomodel", &[]);
-    std::fs::write(d.join("profiles/default.toml"), profile(&d, "")).expect("write");
-    let e = cli::execute(
-        &NoModels,
-        &AllowDeclared,
-        &args(&["run", "hi"]),
-        &d.join("profiles"),
-    )
-    .await
-    .expect_err("no model");
-    assert!(e.to_string().contains("defines no model `mock`"), "{e}");
+    // A profile without the table, or with one for a skill the agent lacks.
+    std::fs::write(p.join("c.toml"), "[log]\nprint = false\n").expect("write");
+    let e = run("c").await.expect_err("missing").to_string();
+    assert!(e.contains("no [skill.model] table"), "{e}");
+    let extra = profile(&d, "[skill.nope]\nx = 1\n");
+    std::fs::write(p.join("d.toml"), extra).expect("write");
+    let e = run("d").await.expect_err("unknown").to_string();
+    assert!(e.contains("no skill `nope`"), "{e}");
 }

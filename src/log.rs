@@ -83,16 +83,16 @@ pub enum EventKind {
         /// How long the model call took, in milliseconds.
         duration_ms: u64,
     },
-    /// The model proposed a call to a skill, or a skill called one of its tools.
+    /// A call: the root skill (id `1`), or a skill calling a tool, a sub-skill or
+    /// a model skill.
     ToolCall {
-        /// Tool use id (`<parent>.<n>` for a skill's own tool call).
+        /// Call id (`<parent id>.<n>`; the root call is `1`).
         id: String,
         /// Skill or tool name.
         name: String,
         /// Input.
         input: Value,
-        /// For a tool called by a skill: the id of the skill call. Absent for the
-        /// model's own calls.
+        /// The id of the calling skill's call. Absent for the root call.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent: Option<String>,
     },
@@ -255,12 +255,23 @@ pub fn read_log_partial(path: &Path) -> io::Result<(Vec<Event>, bool)> {
     Ok((events, false))
 }
 
-/// Positions of `tool_started` events that never got a `tool_result`: the tool
-/// may or may not have finished, so its outcome is unknown.
+/// Positions of `tool_started` events that never got a `tool_result`: the call
+/// may or may not have finished, so its outcome is unknown. A call that is only
+/// open because a call it made is open is not listed, only the innermost one,
+/// and neither is the root call (an unfinished run is noted as interrupted).
 pub fn unknown_outcomes(events: &[Event]) -> Vec<usize> {
-    let mut open: HashMap<(&str, &str), usize> = HashMap::new();
+    type Key<'a> = (&'a str, &'a str);
+    let mut parents: HashMap<Key, &str> = HashMap::new();
+    let mut open: HashMap<Key, usize> = HashMap::new();
     for (i, e) in events.iter().enumerate() {
         match &e.kind {
+            EventKind::ToolCall {
+                id,
+                parent: Some(p),
+                ..
+            } => {
+                parents.insert((&e.run_id, id), p);
+            }
             EventKind::ToolStarted { id } => {
                 open.insert((&e.run_id, id), i);
             }
@@ -270,43 +281,68 @@ pub fn unknown_outcomes(events: &[Event]) -> Vec<usize> {
             _ => {}
         }
     }
-    let mut positions: Vec<_> = open.into_values().collect();
+    let outer: Vec<Key> = open
+        .keys()
+        .filter_map(|k| parents.get(k).map(|p| (k.0, *p)))
+        .collect();
+    let mut positions: Vec<_> = open
+        .into_iter()
+        .filter(|(k, _)| parents.contains_key(k) && !outer.contains(k))
+        .map(|(_, i)| i)
+        .collect();
     positions.sort_unstable();
     positions
+}
+
+/// The call id an event is about, if any.
+fn id_of(e: &Event) -> Option<&str> {
+    match &e.kind {
+        EventKind::ToolCall { id, .. }
+        | EventKind::Allowed { id }
+        | EventKind::Denied { id, .. }
+        | EventKind::ToolStarted { id }
+        | EventKind::ToolResult { id, .. } => Some(id.as_str()),
+        _ => None,
+    }
 }
 
 /// One readable line per event. A started tool with no result is marked
 /// "outcome unknown", and a log with no `end` or `error` is noted as interrupted.
 pub fn format_log(events: &[Event]) -> Vec<String> {
     let unknown = unknown_outcomes(events);
-    // Calls made by a skill are indented under it.
-    let inner: Vec<&str> = events
+    // Each call is indented by how deep it is below the root skill.
+    let parents: HashMap<&str, &str> = events
         .iter()
         .filter_map(|e| match &e.kind {
             EventKind::ToolCall {
                 id,
-                parent: Some(_),
+                parent: Some(p),
                 ..
-            } => Some(id.as_str()),
+            } => Some((id.as_str(), p.as_str())),
             _ => None,
         })
         .collect();
+    let depth = |id: &str| {
+        let (mut n, mut at) = (0, id);
+        while let Some(p) = parents.get(at) {
+            n += 1;
+            at = p;
+        }
+        n
+    };
     let mut lines: Vec<String> = events
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            let indent = match &e.kind {
-                EventKind::ToolCall { id, .. }
-                | EventKind::Allowed { id }
-                | EventKind::Denied { id, .. }
-                | EventKind::ToolStarted { id }
-                | EventKind::ToolResult { id, .. }
-                    if inner.contains(&id.as_str()) =>
-                {
-                    "    "
-                }
-                _ => "",
-            };
+            // A model request is indented like the model call that follows it,
+            // a model reply like the result that precedes it.
+            let level = match &e.kind {
+                EventKind::ModelRequest { .. } => events.get(i + 1).and_then(id_of),
+                EventKind::ModelReply { .. } => i.checked_sub(1).and_then(|j| id_of(&events[j])),
+                _ => id_of(e),
+            }
+            .map_or(0, depth);
+            let indent = "  ".repeat(level);
             match unknown.contains(&i) {
                 true => format!("{indent}{}  <- no result: outcome unknown", format_event(e)),
                 false => format!("{indent}{}", format_event(e)),
@@ -320,6 +356,15 @@ pub fn format_log(events: &[Event]) -> Vec<String> {
         lines.push("(the log ends without end or error: the run was interrupted)".into());
     }
     lines
+}
+
+/// A value as one short line: long inputs and outputs (a model request, say) are cut.
+fn short(value: &Value) -> String {
+    let text = value.to_string();
+    match text.char_indices().nth(120) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
+    }
 }
 
 /// One readable line for an event.
@@ -351,17 +396,17 @@ pub fn format_event(event: &Event) -> String {
             )
         }
         EventKind::ToolCall {
+            id,
             name,
             input,
             parent: None,
-            ..
-        } => format!("[{step}] skill {name} {input}"),
+        } => format!("[{step}] call {id} {name} {}", short(input)),
         EventKind::ToolCall {
+            id,
             name,
             input,
             parent: Some(parent),
-            ..
-        } => format!("[{step}] tool {name} {input} (in skill call {parent})"),
+        } => format!("[{step}] call {id} {name} {} (in {parent})", short(input)),
         EventKind::Allowed { id } => format!("[{step}] allowed {id}"),
         EventKind::Denied { id, reason } => format!("[{step}] denied {id}: {reason}"),
         EventKind::ToolStarted { id } => format!("[{step}] started {id}"),
@@ -371,8 +416,9 @@ pub fn format_event(event: &Event) -> String {
             is_error,
             duration_ms,
         } => format!(
-            "[{step}] result {id} {} {output} ({duration_ms} ms)",
-            if *is_error { "error" } else { "ok" }
+            "[{step}] result {id} {} {} ({duration_ms} ms)",
+            if *is_error { "error" } else { "ok" },
+            short(output)
         ),
         EventKind::Error { message } => format!("error: {message}"),
         EventKind::End {
