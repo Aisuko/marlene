@@ -1,6 +1,6 @@
 # marlene
 
-A small Rust runtime for AI agents that makes every run visible and repeatable.
+A small Rust runtime that turns every AI agent run into evidence: governed, logged and replayable.
 
 - An agent is a name plus one root skill. A skill is Rust code that reaches tools and sub-skills only through `SkillCtx`, so policy, limits and events apply to every call.
 - Every call is logged as an event; any run can be replayed offline from its log.

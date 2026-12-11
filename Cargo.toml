@@ -1,10 +1,10 @@
 [package]
 name = "marlene"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Bowen Street"]
-description = "A small, model-driven SDK for defining and running AI agents in Rust."
+description = "A small Rust runtime that turns every AI agent run into evidence: governed, logged and replayable."
 license = "AGPL-3.0-only"
 repository = "https://github.com/Aisuko/marlene"
 documentation = "https://docs.rs/marlene"
