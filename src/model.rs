@@ -94,6 +94,10 @@ pub struct ModelResponse {
     pub stop_reason: StopReason,
     /// Tokens used by this call.
     pub usage: Usage,
+    /// The model that answered (its id), for the run's disclosure. A model
+    /// skill should set it; [`crate::mock::ModelSkill`] sets [`Model::name`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Errors a model provider can return.

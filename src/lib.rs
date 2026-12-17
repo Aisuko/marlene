@@ -29,7 +29,9 @@
 //! The log is evidence: events are hash-chained ([`verify`]), every run starts
 //! with a [`Manifest`] of what ran, a skill can cite the calls its answer rests
 //! on ([`SkillCtx::cite`]), and [`MemorySink`] / [`ChannelSink`] hand the
-//! events to a wrapper.
+//! events to a wrapper. The output says what it is: [`RunResult::disclosure`]
+//! ([`Disclosure`]: AI generated, run, agent, models, log hash), and
+//! [`report()`] turns a log into a Markdown summary.
 //!
 //! ```
 //! # #[cfg(feature = "macros")] {
@@ -84,6 +86,7 @@ extern crate self as marlene;
 pub mod agent;
 pub mod chain;
 pub mod cli;
+pub mod disclosure;
 pub mod error;
 pub mod limits;
 pub mod llm_loop;
@@ -97,12 +100,14 @@ pub mod model;
 pub mod policy;
 pub mod profile;
 pub mod replay;
+pub mod report;
 pub mod schema;
 pub mod skill;
 pub mod tool;
 
 pub use agent::{Agent, AgentSkill, RunResult, run, run_with};
 pub use chain::{Broken, verify};
+pub use disclosure::Disclosure;
 pub use error::{Error, Result};
 pub use limits::Limits;
 pub use llm_loop::LlmLoop;
@@ -118,6 +123,7 @@ pub use model::{
 pub use policy::{AllowDeclared, CallContext, CallKind, Decision, Policy, PolicyError};
 pub use profile::Profile;
 pub use replay::replay;
+pub use report::report;
 pub use skill::{BoxFuture, Call, FnSkill, Skill, SkillCtx, Sourced, skill_fn};
 pub use tool::{FnTool, Tool, ToolError, ToolSpec, tool_fn};
 

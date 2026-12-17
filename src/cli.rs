@@ -3,7 +3,8 @@
 
 //! The command line, called from a project's `main.rs`:
 //! `marlene::cli::main(&build, &MyPolicy).await`, where `build` makes the agent from the
-//! [`Profile`] (see [`Profile::skill`]). Commands: `run`, `show`, `replay`,
+//! [`Profile`] (see [`Profile::skill`]). Commands: `run`, `show` (`--report`:
+//! a Markdown report of the run), `replay`,
 //! `verify` (the log's hash chain; fails on the first broken event). `run`
 //! puts `--build ID` (else `$MARLENE_BUILD_ID`, if set) in the manifest.
 
@@ -20,9 +21,10 @@ use crate::log::{
 use crate::policy::Policy;
 use crate::profile::Profile;
 use crate::replay::replay;
+use crate::report::report;
 use crate::skill::Skill;
 
-const USAGE: &str = "usage: [--profiles DIR] run [--profile NAME] [--max-steps N] [--max-tokens N] [--max-seconds N] [--max-parallel N] [--log-dir DIR] [--build ID] <input> | show <log> | replay <log> | verify <log>";
+const USAGE: &str = "usage: [--profiles DIR] run [--profile NAME] [--max-steps N] [--max-tokens N] [--max-seconds N] [--max-parallel N] [--log-dir DIR] [--build ID] <input> | show [--report] <log> | replay <log> | verify <log>";
 
 /// The environment variable `run` takes the manifest's build id from when
 /// there is no `--build ID`.
@@ -74,6 +76,7 @@ pub async fn execute(
             }
             Ok(lines.join("\n"))
         }
+        ["show", "--report", path] => Ok(report(&read(path)?)),
         ["verify", path] => {
             let events = read(path)?;
             match verify(&events) {

@@ -104,6 +104,8 @@ pub(crate) struct RunState<'a> {
     check: Check,
     /// Every call id issued so far: what a skill may cite.
     calls: Mutex<HashSet<String>>,
+    /// The models that answered, in order of first reply.
+    models: Mutex<Vec<String>>,
 }
 
 /// How skill outputs are checked.
@@ -138,7 +140,13 @@ impl<'a> RunState<'a> {
             cut: AtomicBool::new(false),
             check: Check::Schema,
             calls: Mutex::default(),
+            models: Mutex::default(),
         }
+    }
+
+    /// The models that answered, in order of first reply.
+    pub(crate) fn models(&self) -> Vec<String> {
+        lock(&self.models).clone()
     }
 
     /// Check skill outputs as `check` says (replay repeats the logged checks).
@@ -463,6 +471,13 @@ impl<'a> SkillCtx<'a> {
                 },
             )
             .map_err(|e| run.fail(e))?;
+        // The model that answered: as it says, else the model skill's name.
+        let model = response.model.as_deref().unwrap_or(skill);
+        let mut models = lock(&run.models);
+        if !models.iter().any(|m| m == model) {
+            models.push(model.to_string());
+        }
+        drop(models);
         let used = {
             let mut usage = lock(&run.usage);
             *usage += response.usage;

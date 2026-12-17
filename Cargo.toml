@@ -1,6 +1,6 @@
 [package]
 name = "marlene"
-version = "0.1.2"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Bowen Street"]
@@ -30,7 +30,7 @@ toml = "1"
 # JSON Schemas of typed tool and skill arguments and outputs (2020-12).
 schemars = "1"
 # `#[marlene::tool]` and `#[marlene::skill]` (feature `macros`, on by default).
-marlene-macros = { version = "=0.1.2", path = "macros", optional = true }
+marlene-macros = { version = "=0.1.6", path = "macros", optional = true }
 # MCP client (feature `mcp`, on by default). rmcp 3.12.1 declares rust-version 1.88, as we do; pinned.
 rmcp = { version = "=3.12.1", default-features = false, features = ["client", "transport-child-process"], optional = true }
 tokio = { version = "1", features = ["rt", "process"], optional = true }

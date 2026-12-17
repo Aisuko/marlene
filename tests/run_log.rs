@@ -205,7 +205,7 @@ async fn replay_repeats_the_run_without_a_model_or_tools() {
     let again = Collect::default();
     let second = replay(&events, &[&again]).await.expect("replay");
 
-    assert_eq!(second, first);
+    assert_eq!(second.normalized(), first.normalized());
     assert_eq!(normalized(&again), normalized_all(&events));
 }
 

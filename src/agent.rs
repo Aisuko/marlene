@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::disclosure::Disclosure;
 use crate::error::{Error, Result};
 use crate::limits::{Limits, Timer};
 use crate::log::{Emitter, EventKind, LogSink};
@@ -94,6 +95,8 @@ pub struct RunResult {
     pub steps: usize,
     /// Token usage summed over all steps.
     pub usage: Usage,
+    /// How the output was made: run, agent, models, log hash.
+    pub disclosure: Disclosure,
 }
 
 impl RunResult {
@@ -103,6 +106,15 @@ impl RunResult {
             Value::String(text) => text.clone(),
             other => other.to_string(),
         }
+    }
+
+    /// A copy without what differs between a run and its replay: the run id
+    /// and the log hash (which covers the run id).
+    pub fn normalized(&self) -> Self {
+        let mut r = self.clone();
+        r.disclosure.run_id.clear();
+        r.disclosure.log_hash.clear();
+        r
     }
 
     /// The output as a `T`; [`Error::Output`] if it does not fit.
@@ -207,7 +219,7 @@ pub(crate) async fn run_clocked(
     )?;
     let (clock, check) = (mode.clock, mode.check);
     match run_root(agent, skill, input, policy, out, limits, clock, check).await {
-        Ok(r) => {
+        Ok(mut r) => {
             out.emit(
                 0,
                 EventKind::End {
@@ -216,6 +228,7 @@ pub(crate) async fn run_clocked(
                     usage: r.usage,
                 },
             )?;
+            r.disclosure.log_hash = out.head();
             Ok(r)
         }
         Err(e) => {
@@ -283,6 +296,15 @@ async fn run_root(
         output: result.content,
         steps: state.steps(),
         usage: state.usage(),
+        disclosure: Disclosure {
+            ai_generated: true,
+            run_id: out.run_id().into(),
+            agent: agent.name().into(),
+            models: state.models(),
+            // The head of the chain, once the `end` event is logged.
+            log_hash: String::new(),
+            marlene: env!("CARGO_PKG_VERSION").into(),
+        },
     })
 }
 
