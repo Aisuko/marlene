@@ -4,7 +4,8 @@
 # Publish marlene-macros, then marlene, to crates.io when a GitHub release is
 # published. The release tag must be `v<version>` matching both Cargo.toml files.
 # Uses crates.io Trusted Publishing (OIDC, no stored token). Each crate needs a
-# trusted publisher on crates.io with workflow `release.yml` and no environment.
+# trusted publisher on crates.io with workflow `release.yml` and no environment;
+# crates.io allows one only after the crate's first (manual) publish.
 name: Release to crates.io
 
 on:
@@ -36,11 +37,16 @@ jobs:
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
 
-      # The macros first: marlene depends on this exact version.
-      - run: cargo publish -p marlene-macros --locked
+      # The macros first: marlene depends on this exact version. A crate whose
+      # version is already on crates.io (e.g. published by hand) is skipped.
+      - name: Publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-
-      - run: cargo publish -p marlene --locked
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          for crate in marlene-macros marlene; do
+            url="https://crates.io/api/v1/crates/$crate/${TAG#v}"
+            code=$(curl -s -o /dev/null -w '%{http_code}' -A 'marlene-release (github.com/Aisuko/marlene)' "$url")
+            if [ "$code" = 200 ]; then echo "$crate ${TAG#v} already on crates.io, skipped"; continue; fi
+            cargo publish -p "$crate" --locked
+          done
