@@ -7,8 +7,9 @@
 
 A small Rust runtime that turns every AI agent run into evidence: governed, logged and replayable.
 
+- Tools and skills are Rust functions: `#[marlene::tool]` / `#[marlene::skill]` on an `async fn` (or `tool_fn` / `skill_fn` without macros) generate the JSON Schemas from the argument and return types. The model decides which function runs; your code decides how.
 - An agent is a name plus one root skill. A skill is Rust code that reaches tools and sub-skills only through `SkillCtx`, so policy, limits and events apply to every call.
-- Every call is logged as an event; any run can be replayed offline from its log.
+- Every call is logged as an event; any run can be replayed offline from its log. A skill's output is checked against its output schema, and the run's output is JSON (`RunResult::parse::<T>()`).
 - Your project implements the traits and compiles to one binary (`cli::main`) with `run`, `show` and `replay`.
 - MCP client (stdio, feature `mcp`, on by default): MCP tools are ordinary `Tool`s.
 
@@ -20,7 +21,24 @@ Current release: **0.1.2** ([crates.io](https://crates.io/crates/marlene)).
 cargo add marlene
 ```
 
-Releasing: bump `version` in `Cargo.toml` and this section, then publish a GitHub release tagged `v<version>`.
+```rust
+use marlene::{SkillCtx, ToolError};
+
+/// Add two numbers.
+#[marlene::tool]
+async fn add(a: i64, b: i64) -> Result<i64, ToolError> {
+    Ok(a + b)
+}
+
+/// The sum of `a` and `b`, through the governed `add` tool.
+#[marlene::skill(tools(add))]
+async fn maths(ctx: &SkillCtx<'_>, a: i64, b: i64) -> Result<i64, ToolError> {
+    let sum = ctx.call("add", serde_json::json!({"a": a, "b": b})).await?;
+    Ok(sum.as_i64().unwrap_or_default())
+}
+```
+
+Releasing: bump `version` in `Cargo.toml` and `macros/Cargo.toml` (and the `marlene-macros` requirement) and this section, then publish a GitHub release tagged `v<version>`; the workflow publishes `marlene-macros` first, then `marlene`.
 
 ## License
 

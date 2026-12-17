@@ -1,0 +1,5 @@
+error: #[tool] needs `description = "..."` or a doc comment
+ --> tests/ui/no_description.rs:7:10
+  |
+7 | async fn add(a: i64, b: i64) -> Result<i64, ToolError> {
+  |          ^^^

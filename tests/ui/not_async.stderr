@@ -1,0 +1,5 @@
+error: #[tool] needs an `async fn`
+ --> tests/ui/not_async.rs:7:1
+  |
+7 | fn add(a: i64, b: i64) -> Result<i64, ToolError> {
+  | ^^

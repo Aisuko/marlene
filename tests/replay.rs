@@ -152,7 +152,7 @@ async fn replays_offline(
         began.elapsed() < Duration::from_millis(500),
         "replay waited"
     );
-    let replayed = replayed.map(|r| r.output).map_err(|e| e.to_string());
+    let replayed = replayed.map(|r| r.text()).map_err(|e| e.to_string());
     assert_eq!(replayed, original);
     assert_eq!(normalized(&again.events()), normalized(&events));
     assert_eq!(bot.ran(), ran, "replay ran a tool");
@@ -177,7 +177,7 @@ async fn replay_of_a_normal_run_runs_nothing() {
     .await
     .expect("run");
     assert_eq!(bot.ran(), 1);
-    replays_offline(log.events(), Ok(result.output), &bot, None).await;
+    replays_offline(log.events(), Ok(result.text()), &bot, None).await;
 }
 
 #[tokio::test]
@@ -191,7 +191,7 @@ async fn replay_of_a_denied_call_repeats_the_denial() {
         .await
         .expect("run");
     assert_eq!((bot.ran(), policy.0.load(Ordering::SeqCst)), (0, 1));
-    replays_offline(log.events(), Ok(result.output), &bot, Some(&policy)).await;
+    replays_offline(log.events(), Ok(result.text()), &bot, Some(&policy)).await;
 }
 
 #[tokio::test]

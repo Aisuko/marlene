@@ -1,0 +1,5 @@
+error: #[tool] functions must return `Result<T, ToolError>`
+ --> tests/ui/no_result.rs:5:33
+  |
+5 | async fn add(a: i64, b: i64) -> i64 {
+  |                                 ^^^

@@ -12,7 +12,7 @@ help:
 	@echo "make coverage-lcov     - write an lcov report to LCOV (default lcov.info), for Codecov"
 
 test:
-	cargo test --all-features --locked
+	cargo test --workspace --all-features --locked
 
 # Idempotent: does nothing when both are already there.
 install-coverage:
@@ -27,8 +27,8 @@ coverage-lcov: install-coverage
 
 check:
 	cargo fmt --all -- --check
-	cargo clippy --all-targets --all-features --locked -- -D warnings
-	cargo clippy --all-targets --no-default-features --locked -- -D warnings
-	cargo test --all-features --locked
-	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features --locked
+	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+	cargo clippy --workspace --all-targets --no-default-features --locked -- -D warnings
+	cargo test --workspace --all-features --locked
+	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 	$(MAKE) coverage

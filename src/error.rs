@@ -22,6 +22,9 @@ pub enum Error {
     /// A log sink or log file failed.
     #[error("log error: {0}")]
     Log(String),
+    /// The run's output does not fit the type asked for ([`crate::RunResult::parse`]).
+    #[error("output error: {0}")]
+    Output(String),
     /// A replay did not match its log.
     #[error("replay error: {0}")]
     Replay(String),
