@@ -17,6 +17,7 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::limits::Limits;
 use crate::model::{ModelRequest, ModelResponse, Usage};
+use crate::policy::CallKind;
 
 /// One event of a run, as written to a log: an envelope around [`EventKind`].
 /// JSON keys: `run_id`, `seq`, `time`, `step`, `type`, `data`.
@@ -95,6 +96,23 @@ pub enum EventKind {
         /// The id of the calling skill's call. Absent for the root call.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         parent: Option<String>,
+        /// Tool, skill or model call (`operation`: `execute_tool`,
+        /// `invoke_skill` or `chat`, after the OpenTelemetry GenAI names).
+        #[serde(default, rename = "operation")]
+        kind: CallKind,
+    },
+    /// A sub-agent starts: call `id` runs another agent's root skill
+    /// ([`AgentSkill`](crate::AgentSkill); OpenTelemetry `invoke_agent`).
+    AgentStart {
+        /// Call id.
+        id: String,
+        /// The sub-agent's name.
+        agent: String,
+    },
+    /// The sub-agent of call `id` finished.
+    AgentEnd {
+        /// Call id.
+        id: String,
     },
     /// The call passed the allowlist and the policy.
     Allowed {
@@ -309,6 +327,8 @@ fn id_of(e: &Event) -> Option<&str> {
         | EventKind::Denied { id, .. }
         | EventKind::ToolStarted { id }
         | EventKind::OutputInvalid { id, .. }
+        | EventKind::AgentStart { id, .. }
+        | EventKind::AgentEnd { id }
         | EventKind::ToolResult { id, .. } => Some(id.as_str()),
         _ => None,
     }
@@ -408,13 +428,17 @@ pub fn format_event(event: &Event) -> String {
             name,
             input,
             parent: None,
+            ..
         } => format!("[{step}] call {id} {name} {}", short(input)),
         EventKind::ToolCall {
             id,
             name,
             input,
             parent: Some(parent),
+            ..
         } => format!("[{step}] call {id} {name} {} (in {parent})", short(input)),
+        EventKind::AgentStart { id, agent } => format!("[{step}] agent {agent} starts in {id}"),
+        EventKind::AgentEnd { id } => format!("[{step}] agent of {id} ends"),
         EventKind::Allowed { id } => format!("[{step}] allowed {id}"),
         EventKind::Denied { id, reason } => format!("[{step}] denied {id}: {reason}"),
         EventKind::ToolStarted { id } => format!("[{step}] started {id}"),

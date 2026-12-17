@@ -32,6 +32,10 @@ pub struct Limits {
     pub max_total_tokens: Option<u64>,
     /// One deadline for the whole run: model, policy and tool calls.
     pub max_time: Option<Duration>,
+    /// Most calls of one [`SkillCtx::join`](crate::SkillCtx::join) running at
+    /// once; the others wait their turn. Not set: all at once.
+    #[serde(default)]
+    pub max_parallel: Option<usize>,
 }
 
 impl Default for Limits {
@@ -47,6 +51,7 @@ impl Limits {
             max_steps,
             max_total_tokens: None,
             max_time: None,
+            max_parallel: None,
         }
     }
 
@@ -61,6 +66,9 @@ impl Limits {
         }
         if self.max_time == Some(Duration::ZERO) {
             return Err(zero("max_seconds"));
+        }
+        if self.max_parallel == Some(0) {
+            return Err(zero("max_parallel"));
         }
         Ok(())
     }

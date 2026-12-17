@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use marlene::mcp::{McpClient, McpTool};
 use marlene::mock::{self, MockModel};
 use marlene::{
-    Decision, Error, Event, EventKind, Limits, LogSink, Policy, PolicyError, Skill, Tool,
-    ToolError, ToolUse,
+    CallContext, Decision, Error, Event, EventKind, Limits, LogSink, Policy, PolicyError, Skill,
+    Tool, ToolError,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -110,7 +110,8 @@ struct Rule(&'static str, AtomicUsize);
 
 #[async_trait]
 impl Policy for Rule {
-    async fn check(&self, call: &ToolUse) -> Result<Decision, PolicyError> {
+    async fn check(&self, cx: &CallContext<'_>) -> Result<Decision, PolicyError> {
+        let call = cx.call;
         self.1.fetch_add(1, Ordering::SeqCst);
         Ok(match call.name == self.0 {
             true => Decision::Deny("no mcp".into()),

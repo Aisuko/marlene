@@ -8,8 +8,8 @@
 //! agent and running a task are all skills; the core knows no model beyond the
 //! provider interface ([`crate::Model`]). Inside [`Skill::run`], every call goes
 //! through the context: [`SkillCtx::call`] (the skill's own tools),
-//! [`SkillCtx::call_skill`] (its sub-skills) and [`SkillCtx::converse`] (a model
-//! skill). The skill's allowlist, the [`Policy`], the limits and the events apply
+//! [`SkillCtx::call_skill`] (its sub-skills), [`SkillCtx::join`] (several at
+//! once) and [`SkillCtx::converse`] (a model skill). The skill's allowlist, the [`Policy`], the limits and the events apply
 //! to each. Each call has its own id (`<parent id>.<n>`, the root is `1`) and its
 //! `tool_call` event names the parent call.
 
@@ -19,6 +19,7 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::Poll;
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -32,7 +33,7 @@ use crate::limits::{Limits, Timer, within};
 use crate::log::{Emitter, EventKind};
 use crate::message::{ToolResult, ToolUse};
 use crate::model::{ModelRequest, ModelResponse, Usage};
-use crate::policy::{Decision, Policy};
+use crate::policy::{CallContext, CallKind, Decision, Policy};
 use crate::schema::{schema_for, validate};
 use crate::tool::{Tool, ToolError, parse_input, to_output};
 
@@ -57,6 +58,12 @@ pub trait Skill: Send + Sync {
     /// The sub-skills this skill may call (its allowlist); names are unique.
     fn skills(&self) -> Vec<&dyn Skill> {
         Vec::new()
+    }
+    /// If this skill is the root of another agent, that agent's name (see
+    /// [`AgentSkill`](crate::AgentSkill)): its calls run in that agent and its
+    /// call is logged between `agent_start` and `agent_end`. Default: none.
+    fn agent(&self) -> Option<&str> {
+        None
     }
     /// The tools this skill may call (its allowlist); names are unique within the skill.
     fn tools(&self) -> Vec<Box<dyn Tool>> {
@@ -159,6 +166,43 @@ impl<'a> RunState<'a> {
     }
 }
 
+/// One call of a [`SkillCtx::join`]: a tool or a sub-skill of the skill.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Call {
+    /// A tool, as [`SkillCtx::call`].
+    Tool {
+        /// Tool name.
+        name: String,
+        /// Its input.
+        input: Value,
+    },
+    /// A sub-skill, as [`SkillCtx::call_skill`].
+    Skill {
+        /// Skill name.
+        name: String,
+        /// Its input.
+        input: Value,
+    },
+}
+
+impl Call {
+    /// A call to the tool `name`.
+    pub fn tool(name: impl Into<String>, input: Value) -> Self {
+        Self::Tool {
+            name: name.into(),
+            input,
+        }
+    }
+
+    /// A call to the sub-skill `name`.
+    pub fn skill(name: impl Into<String>, input: Value) -> Self {
+        Self::Skill {
+            name: name.into(),
+            input,
+        }
+    }
+}
+
 /// The only way a skill reaches its tools, sub-skills and models: allowlist,
 /// policy, limits and events all apply.
 pub struct SkillCtx<'a> {
@@ -166,18 +210,30 @@ pub struct SkillCtx<'a> {
     tools: BTreeMap<String, Box<dyn Tool>>,
     skills: BTreeMap<String, &'a dyn Skill>,
     id: String,
+    /// The name of the skill this context runs.
+    skill: String,
+    /// The agent the skill belongs to.
+    agent: String,
     next: AtomicUsize,
 }
 
 impl<'a> SkillCtx<'a> {
-    /// The context of call `id` to `skill`: its tools and sub-skills are the allowlist.
-    pub(crate) fn new(run: &'a RunState<'a>, skill: &'a dyn Skill, id: String) -> Result<Self> {
+    /// The context of call `id` to `skill` in `agent`: its tools and sub-skills
+    /// are the allowlist.
+    pub(crate) fn new(
+        run: &'a RunState<'a>,
+        skill: &'a dyn Skill,
+        id: String,
+        agent: String,
+    ) -> Result<Self> {
         let (tools, skills) = allowlist(skill)?;
         Ok(Self {
             run,
             tools,
             skills,
             id,
+            skill: skill.name().to_string(),
+            agent,
             next: AtomicUsize::new(0),
         })
     }
@@ -187,16 +243,67 @@ impl<'a> SkillCtx<'a> {
         &self.id
     }
 
+    /// The agent this skill runs in: the run's agent, or a sub-agent.
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+
+    /// The id of this skill's next call.
+    fn next_id(&self) -> String {
+        let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("{}.{n}", self.id)
+    }
+
     /// Call one of the skill's tools. A tool the skill does not own or a policy
     /// denial gives an error and the tool does not run. If a log sink fails the
     /// run ends: later calls do not start and the run fails once the skill returns.
     pub async fn call(&self, tool: &str, input: Value) -> Result<Value, ToolError> {
+        self.tool_as(self.next_id(), tool, input).await
+    }
+
+    /// Call one of the skill's sub-skills, with the same governance as a tool
+    /// call. The sub-skill gets its own context (id `<this id>.<n>`).
+    pub async fn call_skill(&self, name: &str, input: Value) -> Result<Value, ToolError> {
+        self.skill_as(self.next_id(), CallKind::Skill, name, input)
+            .await
+    }
+
+    /// Run several tool and sub-skill calls at once; the results come back in
+    /// the order of `calls`. Ids are given in that order too (`<id>.<n>`,
+    /// `<id>.<n+1>`, ...) and each call is governed and logged as if made
+    /// alone: a denied or failed call does not stop the others. With
+    /// [`Limits::max_parallel`] set, at most that many run at once; the rest
+    /// start, in order, as running ones finish. The time limit cuts off every
+    /// call still running.
+    pub async fn join(&self, calls: Vec<Call>) -> Vec<Result<Value, ToolError>> {
+        let calls: Vec<_> = calls
+            .into_iter()
+            .map(|call| {
+                let id = self.next_id();
+                async move {
+                    match call {
+                        Call::Tool { name, input } => self.tool_as(id, &name, input).await,
+                        Call::Skill { name, input } => {
+                            self.skill_as(id, CallKind::Skill, &name, input).await
+                        }
+                    }
+                }
+            })
+            .collect();
+        let most = self.run.limits.max_parallel.unwrap_or(usize::MAX);
+        join_bounded(calls, most).await
+    }
+
+    /// The governed call `id` to the tool `tool`.
+    async fn tool_as(&self, id: String, tool: &str, input: Value) -> Result<Value, ToolError> {
         let tools = &self.tools;
+        let declared = tools.contains_key(tool);
         self.issue(
+            id,
             tool,
             input,
-            tools.contains_key(tool),
-            "skill",
+            declared,
+            CallKind::Tool,
             |_, input| async move {
                 match tools.get(tool) {
                     Some(t) => t.call(input).await,
@@ -207,24 +314,41 @@ impl<'a> SkillCtx<'a> {
         .await
     }
 
-    /// Call one of the skill's sub-skills, with the same governance as a tool
-    /// call. The sub-skill gets its own context (id `<this id>.<n>`).
-    pub async fn call_skill(&self, name: &str, input: Value) -> Result<Value, ToolError> {
+    /// The governed call `id` (of `kind`) to the sub-skill `name`.
+    pub(crate) async fn skill_as(
+        &self,
+        id: String,
+        kind: CallKind,
+        name: &str,
+        input: Value,
+    ) -> Result<Value, ToolError> {
         let found = self.skills.get(name).copied();
-        let run = self.run;
+        let (run, agent) = (self.run, self.agent.as_str());
         self.issue(
+            id,
             name,
             input,
             found.is_some(),
-            "skill",
+            kind,
             |id, input| async move {
                 let Some(skill) = found else {
                     return Err(ToolError::Failed("skill not found".into()));
                 };
-                run_skill(run, skill, id, input).await
+                run_skill(run, skill, id, input, agent).await
             },
         )
         .await
+    }
+
+    /// Replay: re-issue a logged call of `kind` (not a model call) to the
+    /// replayed sub-skill `name`.
+    pub(crate) async fn replay_call(
+        &self,
+        kind: CallKind,
+        name: &str,
+        input: Value,
+    ) -> Result<Value, ToolError> {
+        self.skill_as(self.next_id(), kind, name, input).await
     }
 
     /// Ask the model skill `skill` (one of the sub-skills) for one turn. The
@@ -251,7 +375,9 @@ impl<'a> SkillCtx<'a> {
             .emit(step, EventKind::ModelRequest { request })
             .map_err(|e| run.fail(e))?;
         let began = Instant::now();
-        let value = self.call_skill(skill, input).await?;
+        let value = self
+            .skill_as(self.next_id(), CallKind::Model, skill, input)
+            .await?;
         let response: ModelResponse = serde_json::from_value(value)
             .map_err(|e| ToolError::Failed(format!("invalid model response: {e}")))?;
         run.out
@@ -307,13 +433,14 @@ impl<'a> SkillCtx<'a> {
         }
     }
 
-    /// One governed call to a tool or sub-skill of this skill.
+    /// One governed call, `id`, to a tool or sub-skill of this skill.
     async fn issue<F, Fut>(
         &self,
+        id: String,
         name: &str,
         input: Value,
         declared: bool,
-        scope: &str,
+        kind: CallKind,
         run: F,
     ) -> Result<Value, ToolError>
     where
@@ -324,17 +451,20 @@ impl<'a> SkillCtx<'a> {
         if lock(&self.run.fatal).is_some() {
             return Err(ToolError::Failed(ENDING.into()));
         }
-        let n = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        let id = format!("{}.{n}", self.id);
         let call = ToolUse {
             id: id.clone(),
             name: name.into(),
             input,
         };
-        let result = govern(self.run, declared, scope, Some(&self.id), &call, |input| {
-            run(id, input)
-        })
-        .await;
+        let cx = CallContext {
+            call: &call,
+            kind,
+            caller: Some(&self.skill),
+            parent: Some(&self.id),
+            depth: id.matches('.').count(),
+            agent: &self.agent,
+        };
+        let result = govern(self.run, declared, &cx, |input| run(id, input)).await;
         match result {
             Ok(r) if r.is_error => Err(ToolError::Failed(
                 r.content
@@ -347,15 +477,72 @@ impl<'a> SkillCtx<'a> {
     }
 }
 
+/// Poll `futures` together, at most `most` at once (the next starts, in order,
+/// when one finishes); their outputs in the order given. Needs no async runtime.
+async fn join_bounded<F: Future>(futures: Vec<F>, most: usize) -> Vec<F::Output> {
+    let mut futures: Vec<Option<Pin<Box<F>>>> =
+        futures.into_iter().map(|f| Some(Box::pin(f))).collect();
+    let mut outputs: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
+    let (mut started, mut running) = (0, Vec::new());
+    std::future::poll_fn(|cx| {
+        loop {
+            while running.len() < most.max(1) && started < futures.len() {
+                running.push(started);
+                started += 1;
+            }
+            let before = running.len();
+            running.retain(|&i| {
+                let Some(future) = futures[i].as_mut() else {
+                    return false;
+                };
+                match future.as_mut().poll(cx) {
+                    Poll::Ready(output) => {
+                        outputs[i] = Some(output);
+                        futures[i] = None;
+                        false
+                    }
+                    Poll::Pending => true,
+                }
+            });
+            if running.is_empty() && started == futures.len() {
+                return Poll::Ready(());
+            }
+            // Nothing finished: wait to be woken. Else start the next ones.
+            if running.len() == before {
+                return Poll::Pending;
+            }
+        }
+    })
+    .await;
+    outputs.into_iter().flatten().collect()
+}
+
 /// Run `skill` as call `id` in its own context, then check its output.
+/// A skill that is another agent's root ([`Skill::agent`]) runs as that agent:
+/// `agent_start` and `agent_end` events surround it.
 pub(crate) async fn run_skill<'a>(
     run: &'a RunState<'a>,
     skill: &'a dyn Skill,
     id: String,
     input: Value,
+    agent: &str,
 ) -> Result<Value, ToolError> {
-    let ctx = SkillCtx::new(run, skill, id).map_err(|e| run.fail(e))?;
-    let value = skill.run(input, &ctx).await?;
+    let sub = skill.agent();
+    let agent = sub.unwrap_or(agent).to_string();
+    let ctx = SkillCtx::new(run, skill, id, agent).map_err(|e| run.fail(e))?;
+    if let Some(agent) = sub {
+        let start = EventKind::AgentStart {
+            id: ctx.id.clone(),
+            agent: agent.into(),
+        };
+        run.out.emit(run.steps(), start).map_err(|e| run.fail(e))?;
+    }
+    let value = skill.run(input, &ctx).await;
+    if sub.is_some() && !run.cut.load(Ordering::Relaxed) {
+        let end = EventKind::AgentEnd { id: ctx.id.clone() };
+        run.out.emit(run.steps(), end).map_err(|e| run.fail(e))?;
+    }
+    let value = value?;
     let errors = match &run.check {
         Check::Schema => skill
             .output_schema()
@@ -423,14 +610,18 @@ const ENDING: &str = "the run is ending";
 pub(crate) async fn govern<Fut>(
     state: &RunState<'_>,
     declared: bool,
-    scope: &str,
-    parent: Option<&str>,
-    call: &ToolUse,
+    cx: &CallContext<'_>,
     run: impl FnOnce(Value) -> Fut,
 ) -> Result<ToolResult>
 where
     Fut: Future<Output = Result<Value, ToolError>>,
 {
+    let call = cx.call;
+    let scope = if cx.parent.is_some() {
+        "skill"
+    } else {
+        "agent"
+    };
     let out = state.out;
     let timer = state.timer.as_ref();
     let step = || state.steps();
@@ -440,7 +631,8 @@ where
             id: call.id.clone(),
             name: call.name.clone(),
             input: call.input.clone(),
-            parent: parent.map(String::from),
+            parent: cx.parent.map(String::from),
+            kind: cx.kind,
         },
     )?;
     let decision = within(timer, async {
@@ -449,7 +641,7 @@ where
         }
         state
             .policy
-            .check(call)
+            .check(cx)
             .await
             .unwrap_or_else(|e| Decision::Deny(format!("policy error: {e}")))
     })

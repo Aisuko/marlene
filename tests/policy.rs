@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use marlene::mock::{self, MockModel};
 use marlene::{
-    AllowDeclared, Decision, Error, Event, EventKind, Limits, LogSink, Policy, PolicyError, Skill,
-    SkillCtx, Tool, ToolError, ToolSpec, ToolUse, replay,
+    AllowDeclared, CallContext, Decision, Error, Event, EventKind, Limits, LogSink, Policy,
+    PolicyError, Skill, SkillCtx, Tool, ToolError, ToolSpec, replay,
 };
 mod common;
 use common::run;
@@ -95,7 +95,8 @@ impl Rule {
 
 #[async_trait]
 impl Policy for Rule {
-    async fn check(&self, call: &ToolUse) -> Result<Decision, PolicyError> {
+    async fn check(&self, cx: &CallContext<'_>) -> Result<Decision, PolicyError> {
+        let call = cx.call;
         if !matches!(call.name.as_str(), "count" | "rm_rf") {
             return Ok(Decision::Allow);
         }

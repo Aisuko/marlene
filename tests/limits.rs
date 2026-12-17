@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use marlene::mock::{self, MockModel};
 use marlene::{
-    AllowDeclared, Decision, Error, Event, EventKind, Limits, LogSink, Model, ModelError,
-    ModelRequest, ModelResponse, Policy, PolicyError, Skill, SkillCtx, Tool, ToolError, ToolSpec,
-    ToolUse, replay,
+    AllowDeclared, CallContext, Decision, Error, Event, EventKind, Limits, LogSink, Model,
+    ModelError, ModelRequest, ModelResponse, Policy, PolicyError, Skill, SkillCtx, Tool, ToolError,
+    ToolSpec, replay,
 };
 mod common;
 use common::run;
@@ -92,7 +92,7 @@ struct SlowPolicy;
 
 #[async_trait]
 impl Policy for SlowPolicy {
-    async fn check(&self, _: &ToolUse) -> Result<Decision, PolicyError> {
+    async fn check(&self, _: &CallContext<'_>) -> Result<Decision, PolicyError> {
         tokio::time::sleep(FOREVER).await;
         Ok(Decision::Allow)
     }

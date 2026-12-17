@@ -3,6 +3,7 @@
 
 //! The [`Agent`] trait and the run loop.
 
+use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -11,8 +12,9 @@ use crate::limits::{Limits, Timer};
 use crate::log::{Emitter, EventKind, LogSink};
 use crate::message::ToolUse;
 use crate::model::Usage;
-use crate::policy::Policy;
-use crate::skill::{Check, RunState, Skill, check_tree, govern, run_skill};
+use crate::policy::{CallContext, CallKind, Policy};
+use crate::skill::{Check, RunState, Skill, SkillCtx, check_tree, govern, run_skill};
+use crate::tool::{Tool, ToolError};
 
 /// An agent: a name and one root skill. Everything it does, calling a model,
 /// calling another agent, running a task, is a skill below the root.
@@ -21,8 +23,65 @@ pub trait Agent: Send + Sync {
     /// Agent name.
     fn name(&self) -> &str;
     /// The root skill. [`run`] calls it with `{"input": <text>}`. To use this
-    /// agent inside another, list its root skill among the other's sub-skills.
+    /// agent inside another, give the other [`Agent::as_skill`].
     fn skill(&self) -> Box<dyn Skill>;
+
+    /// This agent as a sub-skill of another agent: see [`AgentSkill`].
+    fn as_skill(&self) -> AgentSkill
+    where
+        Self: Sized,
+    {
+        AgentSkill::new(self)
+    }
+}
+
+/// Another agent as a sub-skill: one agent calls another like any skill, with
+/// the agent's name. It is the agent's root skill (same description, schemas,
+/// tools and sub-skills), and runs as that agent: its call is logged between
+/// `agent_start` and `agent_end`, and the [`Policy`] sees the sub-agent's name
+/// ([`CallContext::agent`]) for every call inside it. Limits stay those of the
+/// whole run.
+pub struct AgentSkill {
+    name: String,
+    root: Box<dyn Skill>,
+}
+
+impl AgentSkill {
+    /// `agent` as a skill named after it.
+    pub fn new(agent: &dyn Agent) -> Self {
+        Self {
+            name: agent.name().to_string(),
+            root: agent.skill(),
+        }
+    }
+}
+
+#[async_trait]
+impl Skill for AgentSkill {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn description(&self) -> &str {
+        self.root.description()
+    }
+    fn input_schema(&self) -> Value {
+        self.root.input_schema()
+    }
+    fn output_schema(&self) -> Option<Value> {
+        self.root.output_schema()
+    }
+    fn agent(&self) -> Option<&str> {
+        Some(&self.name)
+    }
+    fn skills(&self) -> Vec<&dyn Skill> {
+        self.root.skills()
+    }
+    fn tools(&self) -> Vec<Box<dyn Tool>> {
+        self.root.tools()
+    }
+    async fn run(&self, input: Value, ctx: &SkillCtx<'_>) -> Result<Value, ToolError> {
+        self.root.run(input, ctx).await
+    }
 }
 
 /// The outcome of a finished run.
@@ -154,8 +213,16 @@ async fn run_root(
         name: skill.name().into(),
         input: json!({ "input": input }),
     };
-    let result = govern(&state, true, "agent", None, &call, |input| {
-        run_skill(&state, skill.as_ref(), ROOT_ID.into(), input)
+    let cx = CallContext {
+        call: &call,
+        kind: CallKind::Skill,
+        caller: None,
+        parent: None,
+        depth: 0,
+        agent: agent.name(),
+    };
+    let result = govern(&state, true, &cx, |input| {
+        run_skill(&state, skill.as_ref(), ROOT_ID.into(), input, agent.name())
     })
     .await;
     // A failure that ends the run (a limit, a failed log sink) comes first.

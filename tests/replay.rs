@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use marlene::mock::{self, MockModel};
 use marlene::{
-    AllowDeclared, Decision, Error, Event, EventKind, JsonlSink, Limits, LogSink, Model,
-    ModelError, ModelRequest, ModelResponse, Policy, PolicyError, Skill, SkillCtx, Tool, ToolError,
-    ToolSpec, ToolUse, cli, read_log, read_log_partial, replay,
+    AllowDeclared, CallContext, Decision, Error, Event, EventKind, JsonlSink, Limits, LogSink,
+    Model, ModelError, ModelRequest, ModelResponse, Policy, PolicyError, Skill, SkillCtx, Tool,
+    ToolError, ToolSpec, cli, read_log, read_log_partial, replay,
 };
 mod common;
 use common::run;
@@ -86,7 +86,8 @@ struct Deny(AtomicUsize);
 
 #[async_trait]
 impl Policy for Deny {
-    async fn check(&self, call: &ToolUse) -> Result<Decision, PolicyError> {
+    async fn check(&self, cx: &CallContext<'_>) -> Result<Decision, PolicyError> {
+        let call = cx.call;
         if call.name != "work" {
             return Ok(Decision::Allow);
         }

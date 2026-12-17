@@ -262,6 +262,8 @@ async fn launch_flags_override_the_profile_and_are_logged() {
         "3",
         "--max-tokens",
         "1000",
+        "--max-parallel",
+        "2",
         "--log-dir",
         other.to_str().expect("utf8"),
         "hi",
@@ -284,10 +286,16 @@ async fn launch_flags_override_the_profile_and_are_logged() {
     assert_eq!(settings["skill"]["model"]["reply"], "hello");
     assert_eq!(settings["max_steps"], 3);
     assert_eq!(settings["max_total_tokens"], 1000);
+    assert_eq!(settings["max_parallel"], 2);
+    let marlene::EventKind::Start { limits, .. } = &events[1].kind else {
+        panic!("then the start");
+    };
+    assert_eq!(limits.max_parallel, Some(2));
 
     for (bad, want) in [
         (["--max-steps", "0"], "step"),
         (["--max-seconds", "x"], "not a number"),
+        (["--max-parallel", "0"], "max_parallel must be at least 1"),
     ] {
         let a = args(&["run", bad[0], bad[1], "hi"]);
         let e = cli::execute(&build, &AllowDeclared, &a, &p)
