@@ -3,24 +3,30 @@
 
 //! The command line, called from a project's `main.rs`:
 //! `marlene::cli::main(&build, &MyPolicy).await`, where `build` makes the agent from the
-//! [`Profile`] (see [`Profile::skill`]). Commands: `run`, `show`, `replay`.
+//! [`Profile`] (see [`Profile::skill`]). Commands: `run`, `show`, `replay`,
+//! `verify` (the log's hash chain; fails on the first broken event). `run`
+//! puts `--build ID` (else `$MARLENE_BUILD_ID`, if set) in the manifest.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::agent::{Agent, run_with};
+use crate::chain::verify;
 use crate::error::{Error, Result};
 use crate::log::{
-    Emitter, Event, EventKind, JsonlSink, LogSink, PrintSink, format_log, read_log,
-    read_log_partial,
+    Emitter, Event, JsonlSink, LogSink, PrintSink, format_log, read_log, read_log_partial,
 };
 use crate::policy::Policy;
 use crate::profile::Profile;
 use crate::replay::replay;
 use crate::skill::Skill;
 
-const USAGE: &str = "usage: [--profiles DIR] run [--profile NAME] [--max-steps N] [--max-tokens N] [--max-seconds N] [--max-parallel N] [--log-dir DIR] <input> | show <log> | replay <log>";
+const USAGE: &str = "usage: [--profiles DIR] run [--profile NAME] [--max-steps N] [--max-tokens N] [--max-seconds N] [--max-parallel N] [--log-dir DIR] [--build ID] <input> | show <log> | replay <log> | verify <log>";
+
+/// The environment variable `run` takes the manifest's build id from when
+/// there is no `--build ID`.
+pub const BUILD_ENV: &str = "MARLENE_BUILD_ID";
 
 /// Builds the agent for a run from the loaded profile: it reads the `[skill.<name>]`
 /// tables and fails with [`Error::Config`] when one is missing.
@@ -68,6 +74,16 @@ pub async fn execute(
             }
             Ok(lines.join("\n"))
         }
+        ["verify", path] => {
+            let events = read(path)?;
+            match verify(&events) {
+                Ok(runs) => Ok(format!(
+                    "ok: {} events in {runs} run(s), hash chain intact",
+                    events.len()
+                )),
+                Err(broken) => Err(Error::Verify(format!("{path}: {broken}"))),
+            }
+        }
         ["replay", path] => {
             let result = replay(&read(path)?, &[&PrintSink]).await?;
             Ok(result.text())
@@ -99,10 +115,11 @@ async fn run_cmd(
 ) -> Result<String> {
     let usage = || Error::Config(USAGE.into());
     let (input, mut rest) = args.split_last().ok_or_else(usage)?;
-    let (mut name, mut flags) = (None, Vec::new());
+    let (mut name, mut flags, mut build_id) = (None, Vec::new(), None);
     while let [flag, value, tail @ ..] = rest {
         match *flag {
             "--profile" if name.is_none() => name = Some(*value),
+            "--build" if build_id.is_none() => build_id = Some(value.to_string()),
             "--model" | "--max-steps" | "--max-tokens" | "--max-seconds" | "--max-parallel"
             | "--log-dir"
                 if !flags.iter().any(|(f, _)| f == flag) =>
@@ -129,14 +146,10 @@ async fn run_cmd(
     if profile.log.print {
         sinks.push(&print);
     }
-    let out = Emitter::new(&sinks);
-    out.emit(
-        0,
-        EventKind::Profile {
-            name: name.unwrap_or("default").into(),
-            settings: profile.redacted(),
-        },
-    )?;
+    let mut out = Emitter::new(&sinks).with_profile(name.unwrap_or("default"), &profile);
+    if let Some(build) = build_id.or_else(|| std::env::var(BUILD_ENV).ok()) {
+        out = out.with_build(build);
+    }
     let result = run_with(agent, input, policy, &out, &profile.limits()).await?;
     eprintln!("log: {}", path.display());
     Ok(result.text())

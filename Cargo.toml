@@ -34,6 +34,8 @@ marlene-macros = { version = "=0.1.2", path = "macros", optional = true }
 # MCP client (feature `mcp`, on by default). rmcp 3.12.1 declares rust-version 1.88, as we do; pinned.
 rmcp = { version = "=3.12.1", default-features = false, features = ["client", "transport-child-process"], optional = true }
 tokio = { version = "1", features = ["rt", "process"], optional = true }
+# SHA-256 of the hash-chained log.
+sha2 = "0.11"
 
 [features]
 default = ["mcp", "macros"]

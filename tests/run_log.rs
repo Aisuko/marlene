@@ -107,6 +107,7 @@ fn names(events: &[Event]) -> Vec<&'static str> {
     events
         .iter()
         .map(|e| match &e.kind {
+            EventKind::Manifest(_) => "manifest",
             EventKind::Start { .. } => "start",
             EventKind::ModelRequest { .. } => "request",
             EventKind::ModelReply { .. } => "reply",
@@ -141,7 +142,7 @@ async fn every_step_reaches_every_sink_and_the_file() {
     assert_eq!(
         names(&events),
         [
-            "start", "call", "allowed", "started", // the root skill
+            "manifest", "start", "call", "allowed", "started", // the root skill
             "request", "call", "allowed", "started", "result", "reply", // a model turn
             "call", "allowed", "started", "call", "allowed", "started", "result", "result",
             "request", "call", "allowed", "started", "result", "reply", "call", "allowed",
@@ -296,8 +297,8 @@ async fn events_carry_one_envelope_in_order() {
     assert_eq!(
         steps,
         [
-            0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
-            2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 0
+            0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+            2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 0
         ]
     );
 
@@ -317,7 +318,7 @@ async fn events_carry_one_envelope_in_order() {
     assert!(json["data"]["duration_ms"].is_u64());
     // `parent` on every call but the root: the first call is the root, the next its model call
     let (root, model) = (
-        serde_json::to_value(&events[1]).expect("json"),
+        serde_json::to_value(&events[2]).expect("json"),
         serde_json::to_value(&events[at("model_request") + 1]).expect("json"),
     );
     assert!(root["data"].get("parent").is_none());

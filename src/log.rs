@@ -9,18 +9,23 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::chain::{GENESIS, event_hash};
 use crate::error::{Error, Result};
 use crate::limits::Limits;
+use crate::manifest::{Manifest, SkillInfo};
 use crate::model::{ModelRequest, ModelResponse, Usage};
 use crate::policy::CallKind;
+use crate::profile::Profile;
 
 /// One event of a run, as written to a log: an envelope around [`EventKind`].
-/// JSON keys: `run_id`, `seq`, `time`, `step`, `type`, `data`.
+/// JSON keys: `run_id`, `seq`, `time`, `step`, `type`, `data`, `prev_hash`,
+/// `hash` (the hash chain: see [`crate::chain`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     /// Id of the run this event belongs to.
@@ -34,15 +39,23 @@ pub struct Event {
     /// What happened (`type` and `data` in JSON).
     #[serde(flatten)]
     pub kind: EventKind,
+    /// The `hash` of the run's event before; [`GENESIS`] for the first.
+    #[serde(default)]
+    pub prev_hash: String,
+    /// SHA-256 of this event's canonical JSON without `hash`.
+    #[serde(default)]
+    pub hash: String,
 }
 
 impl Event {
     /// A copy without the values that differ between runs (`run_id`, `time`,
-    /// durations), for comparing a run with its replay.
+    /// durations, and so the hashes), for comparing a run with its replay.
     pub fn normalized(&self) -> Self {
         let mut e = self.clone();
         e.run_id.clear();
         e.time = 0;
+        e.prev_hash.clear();
+        e.hash.clear();
         match &mut e.kind {
             EventKind::ModelReply { duration_ms, .. }
             | EventKind::ToolResult { duration_ms, .. } => *duration_ms = 0,
@@ -56,6 +69,8 @@ impl Event {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum EventKind {
+    /// What ran: the first event of every run.
+    Manifest(Box<Manifest>),
     /// The profile used (keys hidden).
     Profile {
         /// Profile name.
@@ -143,6 +158,13 @@ pub enum EventKind {
         /// How long the tool took, in milliseconds.
         duration_ms: u64,
     },
+    /// Call `id` cites the results of the calls `sources` (made in this run).
+    Cited {
+        /// The citing call.
+        id: String,
+        /// The cited call ids.
+        sources: Vec<String>,
+    },
     /// A skill's output did not fit its output schema; the call fails.
     OutputInvalid {
         /// Call id.
@@ -166,12 +188,16 @@ pub enum EventKind {
     },
 }
 
-/// Stamps events with the run id, sequence number and time, and sends them to
-/// the sinks. Every sink gets the same values.
+/// Stamps events with the run id, sequence number, time and hash chain, and
+/// sends them to the sinks. Every sink gets the same values, in `seq` order.
 pub struct Emitter<'a> {
     run_id: String,
-    seq: AtomicU64,
+    /// The last `seq` and `hash`; locked while the sinks record, so the chain
+    /// and the order the sinks see agree.
+    chain: Mutex<(u64, String)>,
     sinks: &'a [&'a dyn LogSink],
+    build: Option<String>,
+    profile: Option<(String, Value)>,
 }
 
 impl<'a> Emitter<'a> {
@@ -186,9 +212,41 @@ impl<'a> Emitter<'a> {
         );
         Self {
             run_id,
-            seq: AtomicU64::new(0),
+            chain: Mutex::new((0, GENESIS.into())),
             sinks,
+            build: None,
+            profile: None,
         }
+    }
+
+    /// Name the build that runs (a git commit, say) in the run's manifest.
+    pub fn with_build(mut self, build: impl Into<String>) -> Self {
+        self.build = Some(build.into());
+        self
+    }
+
+    /// The profile `name` of this run: logged (secret-like settings hidden)
+    /// right after the manifest, which holds its hash.
+    pub fn with_profile(self, name: impl Into<String>, profile: &Profile) -> Self {
+        self.with_profile_settings(name, profile.redacted())
+    }
+
+    /// A profile as logged: name and redacted settings.
+    pub(crate) fn with_profile_settings(
+        mut self,
+        name: impl Into<String>,
+        settings: Value,
+    ) -> Self {
+        self.profile = Some((name.into(), settings));
+        self
+    }
+
+    pub(crate) fn build(&self) -> Option<&str> {
+        self.build.as_deref()
+    }
+
+    pub(crate) fn profile(&self) -> Option<&(String, Value)> {
+        self.profile.as_ref()
     }
 
     /// The id of this run.
@@ -196,15 +254,29 @@ impl<'a> Emitter<'a> {
         &self.run_id
     }
 
+    /// The `hash` of the last event recorded ([`GENESIS`] before the first).
+    pub fn head(&self) -> String {
+        self.chain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .clone()
+    }
+
     /// Record one event at `step`; the first sink error stops the run.
     pub fn emit(&self, step: usize, kind: EventKind) -> Result<()> {
-        let event = Event {
+        let mut chain = self.chain.lock().unwrap_or_else(|e| e.into_inner());
+        let mut event = Event {
             run_id: self.run_id.clone(),
-            seq: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
+            seq: chain.0 + 1,
             time: now_ms(),
             step,
             kind,
+            prev_hash: chain.1.clone(),
+            hash: String::new(),
         };
+        event.hash = event_hash(&event);
+        *chain = (event.seq, event.hash.clone());
         self.sinks
             .iter()
             .try_for_each(|s| s.record(&event))
@@ -246,6 +318,66 @@ impl LogSink for JsonlSink {
         let mut file = self.0.lock().unwrap_or_else(|e| e.into_inner());
         file.write_all(line.as_bytes())?;
         file.flush()
+    }
+}
+
+/// Keeps every event in memory: for a wrapper that returns the trace with the
+/// result (an API response, say).
+#[derive(Debug, Default)]
+pub struct MemorySink(Mutex<Vec<Event>>);
+
+impl MemorySink {
+    /// An empty sink.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The events so far, leaving the sink empty.
+    pub fn take(&self) -> Vec<Event> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// A copy of the events so far.
+    pub fn events(&self) -> Vec<Event> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl LogSink for MemorySink {
+    fn record(&self, event: &Event) -> io::Result<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(event.clone());
+        Ok(())
+    }
+}
+
+/// Sends each event to a [`std::sync::mpsc`] channel as it happens, so a
+/// wrapper can stream the run (server-sent events, a GraphQL subscription).
+/// Needs no async runtime. If the receiver is gone, recording fails and the
+/// run ends, as with any failed sink.
+#[derive(Debug)]
+pub struct ChannelSink(Sender<Event>);
+
+impl ChannelSink {
+    /// A sink over `sender`.
+    pub fn new(sender: Sender<Event>) -> Self {
+        Self(sender)
+    }
+
+    /// A sink and the receiver of its events.
+    pub fn channel() -> (Self, Receiver<Event>) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        (Self(sender), receiver)
+    }
+}
+
+impl LogSink for ChannelSink {
+    fn record(&self, event: &Event) -> io::Result<()> {
+        self.0
+            .send(event.clone())
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the event receiver is gone"))
     }
 }
 
@@ -329,6 +461,7 @@ fn id_of(e: &Event) -> Option<&str> {
         | EventKind::OutputInvalid { id, .. }
         | EventKind::AgentStart { id, .. }
         | EventKind::AgentEnd { id }
+        | EventKind::Cited { id, .. }
         | EventKind::ToolResult { id, .. } => Some(id.as_str()),
         _ => None,
     }
@@ -358,10 +491,21 @@ pub fn format_log(events: &[Event]) -> Vec<String> {
         }
         n
     };
+    let names: HashMap<&str, &str> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::ToolCall { id, name, .. } => Some((id.as_str(), name.as_str())),
+            _ => None,
+        })
+        .collect();
     let mut lines: Vec<String> = events
         .iter()
         .enumerate()
-        .map(|(i, e)| {
+        .flat_map(|(i, e)| {
+            // The manifest is a header: the run, then its skill tree.
+            if let EventKind::Manifest(m) = &e.kind {
+                return manifest_lines(m);
+            }
             // A model request is indented like the model call that follows it,
             // a model reply like the result that precedes it.
             let level = match &e.kind {
@@ -371,10 +515,21 @@ pub fn format_log(events: &[Event]) -> Vec<String> {
             }
             .map_or(0, depth);
             let indent = "  ".repeat(level);
-            match unknown.contains(&i) {
-                true => format!("{indent}{}  <- no result: outcome unknown", format_event(e)),
-                false => format!("{indent}{}", format_event(e)),
-            }
+            let text = match &e.kind {
+                // Link each source to the call it names.
+                EventKind::Cited { id, sources } => {
+                    let linked: Vec<_> = sources
+                        .iter()
+                        .map(|s| format!("{s} {}", names.get(s.as_str()).unwrap_or(&"?")))
+                        .collect();
+                    format!("[{}] cited by {id}: {}", e.step, linked.join(", "))
+                }
+                _ => format_event(e),
+            };
+            vec![match unknown.contains(&i) {
+                true => format!("{indent}{text}  <- no result: outcome unknown"),
+                false => format!("{indent}{text}"),
+            }]
         })
         .collect();
     if !matches!(
@@ -383,6 +538,36 @@ pub fn format_log(events: &[Event]) -> Vec<String> {
     ) {
         lines.push("(the log ends without end or error: the run was interrupted)".into());
     }
+    lines
+}
+
+/// The manifest as a header: one line for the run, one per skill and tool.
+fn manifest_lines(m: &Manifest) -> Vec<String> {
+    fn tree(skill: &SkillInfo, level: usize, into: &mut Vec<String>) {
+        let indent = format!("| {}", "  ".repeat(level));
+        let agent = skill
+            .agent
+            .as_ref()
+            .map_or(String::new(), |a| format!(" (agent {a})"));
+        into.push(format!(
+            "{indent}skill {}{agent}: {}",
+            skill.name, skill.description
+        ));
+        for tool in &skill.tools {
+            into.push(format!(
+                "{indent}  tool {}: {}",
+                tool.name, tool.description
+            ));
+        }
+        for sub in &skill.skills {
+            tree(sub, level + 1, into);
+        }
+    }
+    let mut lines = vec![format_event_kind(
+        0,
+        &EventKind::Manifest(Box::new(m.clone())),
+    )];
+    tree(&m.root, 0, &mut lines);
     lines
 }
 
@@ -397,8 +582,24 @@ fn short(value: &Value) -> String {
 
 /// One readable line for an event.
 pub fn format_event(event: &Event) -> String {
-    let step = event.step;
-    match &event.kind {
+    format_event_kind(event.step, &event.kind)
+}
+
+fn format_event_kind(step: usize, kind: &EventKind) -> String {
+    match kind {
+        EventKind::Manifest(m) => format!(
+            "manifest: agent {} on marlene {}, policy {}, build {}, profile {}",
+            m.agent,
+            m.marlene,
+            m.policy,
+            m.build.as_deref().unwrap_or("-"),
+            m.profile_hash
+                .as_deref()
+                .map_or("-", |h| &h[..h.len().min(12)])
+        ),
+        EventKind::Cited { id, sources } => {
+            format!("[{step}] cited by {id}: {}", sources.join(", "))
+        }
         EventKind::Profile { name, .. } => format!("profile {name}"),
         EventKind::Start { agent, input, .. } => format!("agent {agent}: {input}"),
         EventKind::ModelRequest { request } => format!(

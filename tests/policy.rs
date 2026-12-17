@@ -180,6 +180,7 @@ async fn an_allowed_call_is_logged_in_order() {
     assert_eq!(
         log.types(),
         [
+            "manifest",
             "start",
             "tool_call", // the root skill
             "allowed",
@@ -227,6 +228,7 @@ async fn a_denied_call_does_not_run_and_the_model_gets_one_reason() {
     assert_eq!(
         log.types(),
         [
+            "manifest",
             "start",
             "tool_call",
             "allowed",

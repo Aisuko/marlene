@@ -191,6 +191,7 @@ async fn over_the_token_limit_no_tool_and_no_model_call_starts() {
     assert_eq!(
         log.types(),
         [
+            "manifest",
             "start",
             "tool_call",
             "allowed",
@@ -264,6 +265,7 @@ async fn the_deadline_cuts_off_a_model_call() {
     assert_eq!(
         log.types(),
         [
+            "manifest",
             "start",
             "tool_call",
             "allowed",
@@ -374,7 +376,7 @@ async fn the_limits_are_logged_and_replay_repeats_limit_errors_without_the_clock
     .expect_err("limit");
     let events = log.events();
     assert!(
-        matches!(&events[0].kind, EventKind::Start { limits, .. } if limits.max_total_tokens == Some(10))
+        matches!(&events[1].kind, EventKind::Start { limits, .. } if limits.max_total_tokens == Some(10))
     );
     let again = Collect::default();
     let repeated = replay(&events, &[&again]).await.expect_err("same limit");

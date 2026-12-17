@@ -25,6 +25,9 @@ pub enum Error {
     /// The run's output does not fit the type asked for ([`crate::RunResult::parse`]).
     #[error("output error: {0}")]
     Output(String),
+    /// A log's hash chain is broken (`marlene verify`).
+    #[error("verify failed: {0}")]
+    Verify(String),
     /// A replay did not match its log.
     #[error("replay error: {0}")]
     Replay(String),
