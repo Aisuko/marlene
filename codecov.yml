@@ -8,6 +8,6 @@ coverage:
       default:
         informational: true
 
-# Pull request comment: sunburst chart, then the diff.
+# Pull request comment: header, then the diff, then the changed files.
 comment:
-  layout: "sunburst, diff"
+  layout: "header, diff, files"

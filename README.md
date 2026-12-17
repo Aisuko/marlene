@@ -13,6 +13,16 @@ A small Rust runtime that turns every AI agent run into evidence: governed, logg
 - Your project implements the traits and compiles to one binary (`cli::main`) with `run`, `show` and `replay`.
 - MCP client (stdio, feature `mcp`, on by default): MCP tools are ordinary `Tool`s.
 
+## Test coverage
+
+<p align="center">
+  <a href="https://app.codecov.io/gh/Aisuko/marlene">
+    <img src="https://codecov.io/gh/Aisuko/marlene/graphs/sunburst.svg?token=PX40XqVFk3" alt="Codecov sunburst: test coverage of marlene by folder and file" width="320">
+  </a>
+</p>
+
+The centre is the whole crate; each ring outward is a folder, then a file. Size is lines of code, colour is coverage (green high, red low). Click to explore.
+
 ## Install
 
 Current release: **0.1.2** ([crates.io](https://crates.io/crates/marlene)).
