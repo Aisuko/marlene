@@ -170,11 +170,14 @@ impl<M: Model> Skill for ModelSkill<M> {
     async fn run(&self, input: Value, _: &SkillCtx<'_>) -> Result<Value, ToolError> {
         let request: ModelRequest =
             serde_json::from_value(input).map_err(|e| ToolError::InvalidInput(e.to_string()))?;
-        let response = self
+        let mut response = self
             .model
             .converse(request)
             .await
             .map_err(|e| ToolError::Failed(e.to_string()))?;
+        response
+            .model
+            .get_or_insert_with(|| self.model.name().to_string());
         serde_json::to_value(response).map_err(|e| ToolError::Failed(e.to_string()))
     }
 }
@@ -206,6 +209,7 @@ pub fn response(content: Vec<ContentBlock>, stop_reason: StopReason) -> ModelRes
             content,
         },
         stop_reason,
+        model: None,
         usage: Usage {
             input_tokens: 10,
             output_tokens: 5,

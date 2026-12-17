@@ -96,6 +96,6 @@ async fn replay_gives_the_same_value() {
         let (result, log) = run_logged(value.clone()).await;
         let replayed = marlene::replay(&log.events(), &[]).await.expect("replay");
         assert_eq!(replayed.output, value);
-        assert_eq!(replayed, result);
+        assert_eq!(replayed.normalized(), result.normalized());
     }
 }

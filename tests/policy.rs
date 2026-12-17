@@ -359,7 +359,7 @@ async fn replay_repeats_denials_and_never_asks_the_user_policy() {
     .expect("run");
     let again = Collect::default();
     let second = replay(&log.events(), &[&again]).await.expect("replay");
-    assert_eq!(second, first);
+    assert_eq!(second.normalized(), first.normalized());
     let norm = |c: &Collect| c.events().iter().map(Event::normalized).collect::<Vec<_>>();
     assert_eq!(norm(&again), norm(&log));
 }
