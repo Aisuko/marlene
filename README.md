@@ -7,14 +7,11 @@
 
 A small Rust runtime that turns every AI agent run into evidence: governed, logged and replayable.
 
-- Tools and skills are Rust functions: `#[marlene::tool]` / `#[marlene::skill]` on an `async fn` (or `tool_fn` / `skill_fn` without macros) generate the JSON Schemas from the argument and return types. The model decides which function runs; your code decides how.
-- An agent is a name plus one root skill. A skill is Rust code that reaches tools and sub-skills only through `SkillCtx`, so policy, limits and events apply to every call.
-- Orchestration in code: `SkillCtx::join` runs calls in parallel (each governed, `Limits::max_parallel`), `AgentSkill` lets one agent call another, and the policy sees a `CallContext` (kind, caller, depth, agent).
-- Every call is logged as an event; any run can be replayed offline from its log. A skill's output is checked against its output schema, and the run's output is JSON (`RunResult::parse::<T>()`).
-- The log is evidence: events are hash-chained (SHA-256, checked by `verify`), every run starts with a manifest of what ran (version, skill and tool tree with schemas, policy, limits, profile hash, build id), skills cite the calls their answer rests on (`SkillCtx::cite`), and `MemorySink` / `ChannelSink` hand the events to your API or stream.
-- The output says what it is: `RunResult::disclosure` (AI generated, run id, agent, models used, log hash, version) for your API response or UI label, and `show --report` turns a log into a Markdown report (manifest, call tree with decisions, sources, limits, output, disclosure, verify status).
-- Your project implements the traits and compiles to one binary (`cli::main`) with `run`, `show [--report]`, `replay` and `verify`.
-- MCP client (stdio, feature `mcp`, on by default): MCP tools are ordinary `Tool`s.
+- **Functions are tools and skills**: `#[marlene::tool]` / `#[marlene::skill]` on an `async fn`; the JSON Schemas come from the types.
+- **Governed**: every call goes through `SkillCtx`, so policy and limits apply, also to parallel calls and sub-agents.
+- **Evidence**: a hash-chained log with a run manifest and cited sources; `replay`, `verify` and `show --report` work offline.
+- **Disclosure**: every result says it is AI generated, by which agent and models.
+- **One binary**: `run`, `show`, `replay`, `verify`; MCP tools (stdio) are ordinary tools.
 
 ## Test coverage
 
