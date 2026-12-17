@@ -3,6 +3,7 @@
 
 //! The [`Agent`] trait and the run loop.
 
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
@@ -11,7 +12,7 @@ use crate::log::{Emitter, EventKind, LogSink};
 use crate::message::ToolUse;
 use crate::model::Usage;
 use crate::policy::Policy;
-use crate::skill::{RunState, Skill, SkillCtx, check_tree, govern};
+use crate::skill::{Check, RunState, Skill, check_tree, govern, run_skill};
 
 /// An agent: a name and one root skill. Everything it does, calling a model,
 /// calling another agent, running a task, is a skill below the root.
@@ -27,18 +28,39 @@ pub trait Agent: Send + Sync {
 /// The outcome of a finished run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunResult {
-    /// The root skill's result (its text if a string, else its JSON).
-    pub output: String,
+    /// The root skill's result, as it returned it.
+    pub output: Value,
     /// Model calls made.
     pub steps: usize,
     /// Token usage summed over all steps.
     pub usage: Usage,
 }
 
+impl RunResult {
+    /// The output as text: a string as it is, any other value as JSON.
+    pub fn text(&self) -> String {
+        match &self.output {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        }
+    }
+
+    /// The output as a `T`; [`Error::Output`] if it does not fit.
+    pub fn parse<T: DeserializeOwned>(&self) -> Result<T> {
+        T::deserialize(&self.output).map_err(|e| {
+            Error::Output(format!(
+                "the output does not fit `{}`: {e}",
+                std::any::type_name::<T>()
+            ))
+        })
+    }
+}
+
 /// Run `agent` on `input`: call its root skill (id `1`) with `{"input": input}`.
 /// Every call below it is governed: only tools and sub-skills a skill declares
 /// can run, and `policy` is asked before each call. Every step goes to `sinks`.
-/// The output is the root skill's result (its text if a string, else its JSON).
+/// The output is the root skill's result ([`RunResult::text`],
+/// [`RunResult::parse`]).
 /// Fails with [`Error::StepLimit`] if the run needs more than `limits.max_steps`
 /// model calls ([`SkillCtx::converse`](crate::SkillCtx::converse)), and with
 /// [`Error::TokenLimit`] or [`Error::TimeLimit`] when those limits are hit (see
@@ -62,7 +84,7 @@ pub async fn run_with(
     out: &Emitter<'_>,
     limits: &Limits,
 ) -> Result<RunResult> {
-    run_clocked(agent, input, policy, out, limits, true).await
+    run_clocked(agent, input, policy, out, limits, true, Check::Schema).await
 }
 
 /// [`run_with`], optionally without enforcing the time limit (replay, which
@@ -74,6 +96,7 @@ pub(crate) async fn run_clocked(
     out: &Emitter<'_>,
     limits: &Limits,
     clock: bool,
+    check: Check,
 ) -> Result<RunResult> {
     limits.validate()?;
     out.emit(
@@ -84,7 +107,7 @@ pub(crate) async fn run_clocked(
             limits: limits.clone(),
         },
     )?;
-    match run_root(agent, input, policy, out, limits, clock).await {
+    match run_root(agent, input, policy, out, limits, clock, check).await {
         Ok(r) => {
             out.emit(
                 0,
@@ -115,6 +138,7 @@ async fn run_root(
     out: &Emitter<'_>,
     limits: &Limits,
     clock: bool,
+    check: Check,
 ) -> Result<RunResult> {
     let skill = agent.skill();
     check_tree(skill.as_ref())?;
@@ -124,15 +148,14 @@ async fn run_root(
         .filter(|_| clock)
         .map(Timer::start)
         .transpose()?;
-    let state = RunState::new(policy, out, limits, timer);
-    let ctx = SkillCtx::new(&state, skill.as_ref(), ROOT_ID.into())?;
+    let state = RunState::new(policy, out, limits, timer).with_check(check);
     let call = ToolUse {
         id: ROOT_ID.into(),
         name: skill.name().into(),
         input: json!({ "input": input }),
     };
     let result = govern(&state, true, "agent", None, &call, |input| {
-        skill.run(input, &ctx)
+        run_skill(&state, skill.as_ref(), ROOT_ID.into(), input)
     })
     .await;
     // A failure that ends the run (a limit, a failed log sink) comes first.
@@ -148,12 +171,8 @@ async fn run_root(
                 .map_or_else(|| result.content.to_string(), String::from),
         ));
     }
-    let output = match result.content {
-        Value::String(text) => text,
-        other => other.to_string(),
-    };
     Ok(RunResult {
-        output,
+        output: result.content,
         steps: state.steps(),
         usage: state.usage(),
     })

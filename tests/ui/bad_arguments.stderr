@@ -1,0 +1,29 @@
+error: #[skill] functions take `ctx: &SkillCtx<'_>` as their first argument
+ --> tests/ui/bad_arguments.rs:7:14
+  |
+7 | async fn plan() -> Result<String, ToolError> {
+  |              ^^
+
+error: `tools` is only for #[skill]
+  --> tests/ui/bad_arguments.rs:11:50
+   |
+11 | #[marlene::tool(description = "tools on a tool", tools(plan))]
+   |                                                  ^^^^^
+
+error: #[tool] arguments must be plain names (`name: Type`)
+  --> tests/ui/bad_arguments.rs:17:14
+   |
+17 | async fn sub((a, b): (i64, i64)) -> Result<i64, ToolError> {
+   |              ^^^^^^
+
+error: #[tool] functions cannot be generic
+  --> tests/ui/bad_arguments.rs:22:12
+   |
+22 | async fn id<T>(t: T) -> Result<T, ToolError> {
+   |            ^
+
+error: unknown argument `model`; expected `name`, `description`, `tools` or `skills`
+  --> tests/ui/bad_arguments.rs:26:44
+   |
+26 | #[marlene::tool(description = "wrong key", model = "x")]
+   |                                            ^^^^^

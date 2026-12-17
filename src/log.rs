@@ -125,6 +125,13 @@ pub enum EventKind {
         /// How long the tool took, in milliseconds.
         duration_ms: u64,
     },
+    /// A skill's output did not fit its output schema; the call fails.
+    OutputInvalid {
+        /// Call id.
+        id: String,
+        /// What is wrong, one entry per error (`<JSON pointer>: <error>`).
+        errors: Vec<String>,
+    },
     /// The run failed.
     Error {
         /// Error text.
@@ -132,8 +139,8 @@ pub enum EventKind {
     },
     /// The run finished.
     End {
-        /// Final answer.
-        output: String,
+        /// The root skill's result.
+        output: Value,
         /// Model calls made.
         steps: usize,
         /// Total usage.
@@ -301,6 +308,7 @@ fn id_of(e: &Event) -> Option<&str> {
         | EventKind::Allowed { id }
         | EventKind::Denied { id, .. }
         | EventKind::ToolStarted { id }
+        | EventKind::OutputInvalid { id, .. }
         | EventKind::ToolResult { id, .. } => Some(id.as_str()),
         _ => None,
     }
@@ -420,14 +428,20 @@ pub fn format_event(event: &Event) -> String {
             if *is_error { "error" } else { "ok" },
             short(output)
         ),
+        EventKind::OutputInvalid { id, errors } => {
+            format!("[{step}] invalid output {id}: {}", errors.join("; "))
+        }
         EventKind::Error { message } => format!("error: {message}"),
         EventKind::End {
             output,
             steps,
             usage,
         } => format!(
-            "done: {steps} steps, {} tokens: {output}",
-            usage.total_tokens()
+            "done: {steps} steps, {} tokens: {}",
+            usage.total_tokens(),
+            output
+                .as_str()
+                .map_or_else(|| output.to_string(), String::from)
         ),
     }
 }

@@ -20,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::log::{Emitter, Event, EventKind, LogSink, unknown_outcomes};
 use crate::message::ToolUse;
 use crate::policy::{Decision, Policy, PolicyError};
-use crate::skill::{Skill, SkillCtx};
+use crate::skill::{Check, Skill, SkillCtx};
 use crate::tool::ToolError;
 
 /// One logged call.
@@ -34,6 +34,8 @@ struct Node {
     model: bool,
     decision: Option<Decision>,
     result: Option<(Value, bool)>,
+    /// The output did not fit the skill's schema (`output_invalid`).
+    invalid: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -116,6 +118,10 @@ impl Skill for Replay {
                     .map(|_| Value::Null),
                 _ => ctx.call_skill(&child.name, child.input.clone()).await,
             };
+        }
+        if node.is_some_and(|n| n.invalid.is_some()) {
+            // The runtime repeats the logged `output_invalid` for this call.
+            return Ok(Value::Null);
         }
         let (text, logged) = match node.and_then(|n| n.result.clone()) {
             Some((out, false)) => return Ok(out),
@@ -290,6 +296,11 @@ pub async fn replay(events: &[Event], sinks: &[&dyn LogSink]) -> Result<RunResul
                     n.result = Some((output.clone(), *is_error));
                 }
             }
+            EventKind::OutputInvalid { id, errors } => {
+                if let Some(n) = plan.nodes.get_mut(id) {
+                    n.invalid = Some(errors.clone());
+                }
+            }
             _ => {}
         }
         model_next = false;
@@ -311,8 +322,22 @@ pub async fn replay(events: &[Event], sinks: &[&dyn LogSink]) -> Result<RunResul
     // Same limits as logged, but the time limit is not enforced: replay never
     // depends on the clock.
     let out = Emitter::new(sinks);
+    let invalid = plan
+        .nodes
+        .iter()
+        .filter_map(|(id, n)| Some((id.clone(), n.invalid.clone()?)))
+        .collect();
     let policy = Logged(plan);
-    let result = run_clocked(&agent, input, &policy, &out, limits, false).await?;
+    let result = run_clocked(
+        &agent,
+        input,
+        &policy,
+        &out,
+        limits,
+        false,
+        Check::Logged(invalid),
+    )
+    .await?;
     if let Some(EventKind::End { output, .. }) = events.last().map(|e| &e.kind)
         && *output != result.output
     {

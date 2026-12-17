@@ -16,35 +16,34 @@
 //! `run`, `show` and `replay` commands; a [`Profile`] carries free-form
 //! `[skill.<name>]` settings your `build` function reads.
 //!
-//! ```
-//! use async_trait::async_trait;
-//! use marlene::mock::{self, MockModel, ModelSkill};
-//! use marlene::{Agent, AllowDeclared, Limits, LlmLoop, Skill, Tool, ToolError, ToolSpec, run};
-//! use serde_json::{Value, json};
+//! Tools and skills are Rust functions: `#[marlene::tool]` and
+//! `#[marlene::skill]` (feature `macros`, on by default) make an async function
+//! a [`Tool`] or a [`Skill`], with JSON Schemas generated from its argument and
+//! return types; [`tool_fn`] and [`skill_fn`] do the same without the macros.
+//! A skill's output is checked against its output schema, and the run's output
+//! is JSON ([`RunResult::parse`] reads it as your type).
 //!
-//! struct Add;
-//! #[async_trait]
-//! impl Tool for Add {
-//!     fn spec(&self) -> ToolSpec {
-//!         ToolSpec {
-//!             name: "add".into(),
-//!             description: "Add two numbers".into(),
-//!             input_schema: json!({"type": "object"}),
-//!         }
-//!     }
-//!     async fn call(&self, input: Value) -> Result<Value, ToolError> {
-//!         Ok(json!(input["a"].as_i64().unwrap_or(0) + input["b"].as_i64().unwrap_or(0)))
-//!     }
+//! ```
+//! # #[cfg(feature = "macros")] {
+//! use marlene::mock::{self, MockModel, ModelSkill};
+//! use marlene::{Agent, AllowDeclared, Limits, LlmLoop, Skill, SkillCtx, ToolError, run};
+//! use serde_json::json;
+//!
+//! /// Add two numbers.
+//! #[marlene::tool]
+//! async fn add(a: i64, b: i64) -> Result<i64, ToolError> {
+//!     Ok(a + b)
 //! }
-//! // A skill the model can call; by default it runs its tools one by one.
-//! struct Maths;
-//! impl Skill for Maths {
-//!     fn name(&self) -> &str { "maths" }
-//!     fn description(&self) -> &str { "Arithmetic" }
-//!     fn tools(&self) -> Vec<Box<dyn Tool>> { vec![Box::new(Add)] }
+//!
+//! /// Arithmetic: the sum of `a` and `b`.
+//! #[marlene::skill(tools(add))]
+//! async fn maths(ctx: &SkillCtx<'_>, a: i64, b: i64) -> Result<i64, ToolError> {
+//!     let sum = ctx.call("add", json!({"a": a, "b": b})).await?;
+//!     Ok(sum.as_i64().unwrap_or_default())
 //! }
+//!
 //! // The agent: a name and a root skill. Here the root is a model loop over a
-//! // (mock) model skill and `Maths`.
+//! // (mock) model skill and `maths`.
 //! struct Calc(MockModel);
 //! impl Agent for Calc {
 //!     fn name(&self) -> &str { "calc" }
@@ -52,7 +51,7 @@
 //!         Box::new(
 //!             LlmLoop::new("calc", "Use skills for arithmetic.", "model")
 //!                 .skill(ModelSkill::new("model", self.0.clone()))
-//!                 .skill(Maths),
+//!                 .skill(maths),
 //!         )
 //!     }
 //! }
@@ -63,12 +62,16 @@
 //!     mock::text("2 + 3 = 5"),
 //! ]);
 //! let result = run(&Calc(model), "2 + 3?", &AllowDeclared, &[], &Limits::steps(10)).await.unwrap();
-//! assert_eq!(result.output, "2 + 3 = 5");
+//! assert_eq!(result.text(), "2 + 3 = 5");
 //! assert_eq!(result.steps, 2);
 //! # });
+//! # }
 //! ```
 
 #![warn(missing_docs)]
+
+// The macros name `::marlene`; this lets them work inside the crate too.
+extern crate self as marlene;
 
 pub mod agent;
 pub mod cli;
@@ -84,6 +87,7 @@ pub mod model;
 pub mod policy;
 pub mod profile;
 pub mod replay;
+pub mod schema;
 pub mod skill;
 pub mod tool;
 
@@ -102,5 +106,26 @@ pub use model::{
 pub use policy::{AllowDeclared, Decision, Policy, PolicyError};
 pub use profile::Profile;
 pub use replay::replay;
-pub use skill::{Skill, SkillCtx};
-pub use tool::{Tool, ToolError, ToolSpec};
+pub use skill::{BoxFuture, FnSkill, Skill, SkillCtx, skill_fn};
+pub use tool::{FnTool, Tool, ToolError, ToolSpec, tool_fn};
+
+/// `#[marlene::tool]` and `#[marlene::skill]`: async functions as tools and
+/// skills (feature `macros`, on by default). See [`marlene_macros`].
+#[cfg(feature = "macros")]
+pub use marlene_macros::{skill, tool};
+
+/// The `schemars` version marlene uses, for `#[derive(JsonSchema)]` on
+/// argument and output types.
+pub use schemars;
+
+#[doc(hidden)]
+pub mod __private {
+    //! What the macros expand to. Not a stable API.
+    pub use crate::schema::schema_for;
+    pub use crate::tool::{parse_input, to_output};
+    pub use async_trait::async_trait;
+    pub use schemars;
+    pub use serde;
+    pub use serde_json::Value;
+    pub use std::sync::LazyLock;
+}

@@ -18,23 +18,32 @@ include = [
     "/LICENSE",
 ]
 
+[workspace]
+members = ["macros"]
+
 [dependencies]
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 toml = "1"
+# JSON Schemas of typed tool and skill arguments and outputs (2020-12).
+schemars = "1"
+# `#[marlene::tool]` and `#[marlene::skill]` (feature `macros`, on by default).
+marlene-macros = { version = "=0.1.2", path = "macros", optional = true }
 # MCP client (feature `mcp`, on by default). rmcp 3.12.1 declares rust-version 1.88, as we do; pinned.
 rmcp = { version = "=3.12.1", default-features = false, features = ["client", "transport-child-process"], optional = true }
 tokio = { version = "1", features = ["rt", "process"], optional = true }
 
 [features]
-default = ["mcp"]
+default = ["mcp", "macros"]
+macros = ["dep:marlene-macros"]
 mcp = ["dep:rmcp", "dep:tokio"]
 
 [dev-dependencies]
 rmcp = { version = "=3.12.1", default-features = false, features = ["server", "client", "transport-async-rw"] }
 tokio = { version = "1", features = ["rt", "macros", "time"] }
+trybuild = "1"
 
 [package.metadata.docs.rs]
 all-features = true

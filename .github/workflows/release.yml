@@ -1,10 +1,10 @@
 # Copyright (c) 2026 Bowen Street
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Publish marlene to crates.io when a GitHub release is published.
-# The release tag must be `v<version>` matching Cargo.toml.
-# Uses crates.io Trusted Publishing (OIDC, no stored token). The trusted
-# publisher on crates.io must have workflow `release.yml` and no environment.
+# Publish marlene-macros, then marlene, to crates.io when a GitHub release is
+# published. The release tag must be `v<version>` matching both Cargo.toml files.
+# Uses crates.io Trusted Publishing (OIDC, no stored token). Each crate needs a
+# trusted publisher on crates.io with workflow `release.yml` and no environment.
 name: Release to crates.io
 
 on:
@@ -28,12 +28,19 @@ jobs:
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          [ "$TAG" = "v$version" ] || { echo "::error::Tag $TAG != v$version in Cargo.toml"; exit 1; }
+          for crate in marlene marlene-macros; do
+            version=$(cargo metadata --no-deps --format-version 1 | jq -r --arg c "$crate" '.packages[] | select(.name == $c) | .version')
+            [ "$TAG" = "v$version" ] || { echo "::error::Tag $TAG != v$version of $crate"; exit 1; }
+          done
 
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
 
-      - run: cargo publish --locked
+      # The macros first: marlene depends on this exact version.
+      - run: cargo publish -p marlene-macros --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+      - run: cargo publish -p marlene --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

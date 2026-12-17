@@ -70,7 +70,7 @@ pub async fn execute(
         }
         ["replay", path] => {
             let result = replay(&read(path)?, &[&PrintSink]).await?;
-            Ok(result.output)
+            Ok(result.text())
         }
         _ => Err(Error::Config(USAGE.into())),
     }
@@ -138,7 +138,7 @@ async fn run_cmd(
     )?;
     let result = run_with(agent, input, policy, &out, &profile.limits()).await?;
     eprintln!("log: {}", path.display());
-    Ok(result.output)
+    Ok(result.text())
 }
 
 /// Every `[skill.<name>]` table must name a skill of the agent's tree.

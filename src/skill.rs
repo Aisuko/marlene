@@ -13,13 +13,18 @@
 //! to each. Each call has its own id (`<parent id>.<n>`, the root is `1`) and its
 //! `tool_call` event names the parent call.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use async_trait::async_trait;
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
@@ -28,7 +33,8 @@ use crate::log::{Emitter, EventKind};
 use crate::message::{ToolResult, ToolUse};
 use crate::model::{ModelRequest, ModelResponse, Usage};
 use crate::policy::{Decision, Policy};
-use crate::tool::{Tool, ToolError};
+use crate::schema::{schema_for, validate};
+use crate::tool::{Tool, ToolError, parse_input, to_output};
 
 /// A skill: one action. Downstream projects implement it; override
 /// [`Skill::run`] to orchestrate tools and sub-skills.
@@ -41,6 +47,12 @@ pub trait Skill: Send + Sync {
     /// JSON Schema of the skill's input (default: any object).
     fn input_schema(&self) -> Value {
         json!({"type": "object"})
+    }
+    /// JSON Schema of the skill's output (default: none, not checked). When
+    /// set, the runtime checks each successful result against it: an output
+    /// that does not fit is logged as `output_invalid` and the call fails.
+    fn output_schema(&self) -> Option<Value> {
+        None
     }
     /// The sub-skills this skill may call (its allowlist); names are unique.
     fn skills(&self) -> Vec<&dyn Skill> {
@@ -82,6 +94,17 @@ pub(crate) struct RunState<'a> {
     /// Replay: the log was cut at a call that has no result, so calls end
     /// without one, as in the original run.
     cut: AtomicBool,
+    check: Check,
+}
+
+/// How skill outputs are checked.
+#[derive(Default)]
+pub(crate) enum Check {
+    /// Against each skill's [`Skill::output_schema`].
+    #[default]
+    Schema,
+    /// Replay: the calls whose output was logged as invalid, with the errors.
+    Logged(HashMap<String, Vec<String>>),
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -104,7 +127,14 @@ impl<'a> RunState<'a> {
             usage: Mutex::new(Usage::default()),
             fatal: Mutex::new(None),
             cut: AtomicBool::new(false),
+            check: Check::Schema,
         }
+    }
+
+    /// Check skill outputs as `check` says (replay repeats the logged checks).
+    pub(crate) fn with_check(mut self, check: Check) -> Self {
+        self.check = check;
+        self
     }
 
     /// Model calls made so far.
@@ -191,10 +221,7 @@ impl<'a> SkillCtx<'a> {
                 let Some(skill) = found else {
                     return Err(ToolError::Failed("skill not found".into()));
                 };
-                match SkillCtx::new(run, skill, id) {
-                    Ok(ctx) => skill.run(input, &ctx).await,
-                    Err(e) => Err(run.fail(e)),
-                }
+                run_skill(run, skill, id, input).await
             },
         )
         .await
@@ -320,6 +347,38 @@ impl<'a> SkillCtx<'a> {
     }
 }
 
+/// Run `skill` as call `id` in its own context, then check its output.
+pub(crate) async fn run_skill<'a>(
+    run: &'a RunState<'a>,
+    skill: &'a dyn Skill,
+    id: String,
+    input: Value,
+) -> Result<Value, ToolError> {
+    let ctx = SkillCtx::new(run, skill, id).map_err(|e| run.fail(e))?;
+    let value = skill.run(input, &ctx).await?;
+    let errors = match &run.check {
+        Check::Schema => skill
+            .output_schema()
+            .map(|schema| validate(&schema, &value))
+            .unwrap_or_default(),
+        Check::Logged(invalid) => invalid.get(&ctx.id).cloned().unwrap_or_default(),
+    };
+    if errors.is_empty() {
+        return Ok(value);
+    }
+    let text = format!("invalid output: {}", errors.join("; "));
+    run.out
+        .emit(
+            run.steps(),
+            EventKind::OutputInvalid {
+                id: ctx.id.clone(),
+                errors,
+            },
+        )
+        .map_err(|e| run.fail(e))?;
+    Err(ToolError::Failed(text))
+}
+
 type Allowlist<'a> = (
     BTreeMap<String, Box<dyn Tool>>,
     BTreeMap<String, &'a dyn Skill>,
@@ -443,5 +502,108 @@ where
             )?;
             Ok(result)
         }
+    }
+}
+
+/// A boxed, sendable future: what a [`skill_fn`] closure returns.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// A [`Skill`] made from an async closure of typed arguments: see [`skill_fn`].
+pub struct FnSkill<A, O, F> {
+    name: String,
+    description: String,
+    f: F,
+    tools: Vec<Arc<dyn Tool>>,
+    skills: Vec<Box<dyn Skill>>,
+    types: PhantomData<fn(A) -> O>,
+}
+
+/// A typed skill without the macro: `f` gets the skill's context and its
+/// arguments as one deserializable struct `A` (its JSON Schema is the input
+/// schema) and returns a future (`Box::pin(async move { .. })`) of a
+/// serializable `O` (its JSON Schema is the output schema, checked by the
+/// runtime). Add what it may call with [`FnSkill::tool`] and [`FnSkill::skill`].
+///
+/// ```
+/// use marlene::{Skill, ToolError, skill_fn, tool_fn};
+/// use schemars::JsonSchema;
+/// use serde::Deserialize;
+/// use serde_json::json;
+///
+/// #[derive(Deserialize, JsonSchema)]
+/// struct Topic { topic: String }
+///
+/// let echo = tool_fn("echo", "Echo", |t: Topic| async move { Ok::<_, ToolError>(t.topic) });
+/// let research = skill_fn("research", "Research a topic", |ctx, t: Topic| {
+///     Box::pin(async move { ctx.call("echo", json!({"topic": t.topic})).await })
+/// })
+/// .tool(echo);
+/// assert_eq!(research.tools().len(), 1);
+/// ```
+pub fn skill_fn<A, O, F>(
+    name: impl Into<String>,
+    description: impl Into<String>,
+    f: F,
+) -> FnSkill<A, O, F>
+where
+    A: DeserializeOwned + JsonSchema + Send,
+    O: Serialize + JsonSchema,
+    F: for<'c, 'd> Fn(&'c SkillCtx<'d>, A) -> BoxFuture<'c, Result<O, ToolError>> + Send + Sync,
+{
+    FnSkill {
+        name: name.into(),
+        description: description.into(),
+        f,
+        tools: Vec::new(),
+        skills: Vec::new(),
+        types: PhantomData,
+    }
+}
+
+impl<A, O, F> FnSkill<A, O, F> {
+    /// Add a tool the skill may call.
+    pub fn tool(mut self, tool: impl Tool + 'static) -> Self {
+        self.tools.push(Arc::new(tool));
+        self
+    }
+
+    /// Add a sub-skill the skill may call.
+    pub fn skill(mut self, skill: impl Skill + 'static) -> Self {
+        self.skills.push(Box::new(skill));
+        self
+    }
+}
+
+#[async_trait]
+impl<A, O, F> Skill for FnSkill<A, O, F>
+where
+    A: DeserializeOwned + JsonSchema + Send,
+    O: Serialize + JsonSchema,
+    F: for<'c, 'd> Fn(&'c SkillCtx<'d>, A) -> BoxFuture<'c, Result<O, ToolError>> + Send + Sync,
+{
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn description(&self) -> &str {
+        &self.description
+    }
+    fn input_schema(&self) -> Value {
+        schema_for::<A>()
+    }
+    fn output_schema(&self) -> Option<Value> {
+        Some(schema_for::<O>())
+    }
+    fn tools(&self) -> Vec<Box<dyn Tool>> {
+        self.tools
+            .iter()
+            .map(|t| Box::new(t.clone()) as Box<dyn Tool>)
+            .collect()
+    }
+    fn skills(&self) -> Vec<&dyn Skill> {
+        self.skills.iter().map(|s| s.as_ref()).collect()
+    }
+    async fn run(&self, input: Value, ctx: &SkillCtx<'_>) -> Result<Value, ToolError> {
+        let args = parse_input(input)?;
+        to_output((self.f)(ctx, args).await?)
     }
 }

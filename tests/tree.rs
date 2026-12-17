@@ -137,7 +137,7 @@ async fn a_root_skill_with_no_model_runs_with_no_model_events() {
     .await
     .expect("run");
     assert_eq!(result.steps, 0, "no model call, no step");
-    let output: Value = serde_json::from_str(&result.output).expect("json output");
+    let output = &result.output;
     assert_eq!(output["a"], "hi");
     assert_eq!(output["b"], "again");
     assert!(

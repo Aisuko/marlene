@@ -1,0 +1,21 @@
+[package]
+name = "marlene-macros"
+version = "0.1.2"
+edition = "2024"
+rust-version = "1.88"
+authors = ["Bowen Street"]
+description = "Proc macros for marlene: async functions as tools and skills."
+license = "AGPL-3.0-only"
+repository = "https://github.com/Aisuko/marlene"
+documentation = "https://docs.rs/marlene-macros"
+readme = "README.md"
+keywords = ["agent", "llm", "ai", "tools", "macro"]
+categories = ["development-tools::procedural-macro-helpers"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }

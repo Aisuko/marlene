@@ -43,3 +43,20 @@ pub async fn run<M: Model + Clone + 'static>(
 ) -> Result<RunResult, Error> {
     marlene::run(&Rooted(pack, model.clone()), input, policy, sinks, limits).await
 }
+
+/// A sink that keeps every event, for tests.
+#[derive(Default)]
+pub struct Collect(std::sync::Mutex<Vec<marlene::Event>>);
+
+impl Collect {
+    pub fn events(&self) -> Vec<marlene::Event> {
+        self.0.lock().expect("lock").clone()
+    }
+}
+
+impl LogSink for Collect {
+    fn record(&self, event: &marlene::Event) -> std::io::Result<()> {
+        self.0.lock().expect("lock").push(event.clone());
+        Ok(())
+    }
+}
