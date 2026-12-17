@@ -18,8 +18,7 @@ use serde_json::Value;
 use crate::agent::{Agent, RunResult, run_clocked};
 use crate::error::{Error, Result};
 use crate::log::{Emitter, Event, EventKind, LogSink, unknown_outcomes};
-use crate::message::ToolUse;
-use crate::policy::{Decision, Policy, PolicyError};
+use crate::policy::{CallContext, CallKind, Decision, Policy, PolicyError};
 use crate::skill::{Check, Skill, SkillCtx};
 use crate::tool::ToolError;
 
@@ -32,6 +31,10 @@ struct Node {
     children: Vec<String>,
     /// The call was the model call of a `converse` (a `model_request` came first).
     model: bool,
+    /// Tool, skill or model call, as logged.
+    kind: CallKind,
+    /// The call ran a sub-agent (`agent_start`): its name.
+    agent: Option<String>,
     decision: Option<Decision>,
     result: Option<(Value, bool)>,
     /// The output did not fit the skill's schema (`output_invalid`).
@@ -50,10 +53,10 @@ struct Logged(Arc<Plan>);
 
 #[async_trait]
 impl Policy for Logged {
-    async fn check(&self, call: &ToolUse) -> Result<Decision, PolicyError> {
+    async fn check(&self, cx: &CallContext<'_>) -> Result<Decision, PolicyError> {
         self.0
             .nodes
-            .get(&call.id)
+            .get(&cx.call.id)
             .and_then(|n| n.decision.clone())
             .ok_or_else(|| PolicyError("replay: no logged decision for this call".into()))
     }
@@ -65,6 +68,8 @@ struct Replay {
     name: String,
     plan: Arc<Plan>,
     kids: Vec<Replay>,
+    /// The calls of this name ran a sub-agent of this name.
+    agent: Option<String>,
 }
 
 impl Replay {
@@ -85,8 +90,14 @@ impl Replay {
                 name: name.into(),
                 plan: plan.clone(),
                 kids: Replay::build(plan, &same),
+                agent: Replay::agent_of(plan, &same),
             })
             .collect()
+    }
+
+    /// The sub-agent the calls `ids` ran, if any.
+    fn agent_of(plan: &Plan, ids: &[&String]) -> Option<String> {
+        ids.iter().find_map(|id| plan.nodes[*id].agent.clone())
     }
 }
 
@@ -104,6 +115,10 @@ impl Skill for Replay {
         self.kids.iter().map(|k| k as &dyn Skill).collect()
     }
 
+    fn agent(&self) -> Option<&str> {
+        self.agent.as_deref()
+    }
+
     async fn run(&self, _: Value, ctx: &SkillCtx<'_>) -> Result<Value, ToolError> {
         let id = ctx.call_id();
         let node = self.plan.nodes.get(id);
@@ -116,7 +131,10 @@ impl Skill for Replay {
                     .converse(&child.name, request)
                     .await
                     .map(|_| Value::Null),
-                _ => ctx.call_skill(&child.name, child.input.clone()).await,
+                _ => {
+                    ctx.replay_call(child.kind, &child.name, child.input.clone())
+                        .await
+                }
             };
         }
         if node.is_some_and(|n| n.invalid.is_some()) {
@@ -154,10 +172,12 @@ impl Agent for Replayed {
     }
 
     fn skill(&self) -> Box<dyn Skill> {
+        let plan = &self.root.plan;
         Box::new(Replay {
             name: self.root.name.clone(),
-            plan: self.root.plan.clone(),
-            kids: Replay::build(&self.root.plan, &[&self.root.plan.root]),
+            plan: plan.clone(),
+            kids: Replay::build(plan, &[&plan.root]),
+            agent: Replay::agent_of(plan, &[&plan.root]),
         })
     }
 }
@@ -169,7 +189,9 @@ fn check_complete(events: &[Event]) -> Result<()> {
             "call {id} to `{name}` has no allowed or denied event: the log was cut before the policy answered"
         ))
     };
-    let mut pending: Option<(&str, &str)> = None;
+    // Calls waiting for their decision. Parallel calls interleave, so several
+    // can wait at once; one still waiting at the end was cut off.
+    let mut pending: Vec<(&str, &str)> = Vec::new();
     let mut names: HashMap<&str, &str> = HashMap::new();
     // Calls to a model skill (a `model_request` came right before): asking a
     // model has no effect, so a cut-off one is no reason to refuse.
@@ -184,13 +206,12 @@ fn check_complete(events: &[Event]) -> Result<()> {
         after_request = matches!(e.kind, EventKind::ModelRequest { .. });
         match &e.kind {
             EventKind::ToolCall { id, name, .. } => {
-                if let Some((p, n)) = pending {
-                    return Err(undecided(p, n));
-                }
-                pending = Some((id, name));
+                pending.push((id, name));
                 names.insert(id, name);
             }
-            EventKind::Allowed { .. } | EventKind::Denied { .. } => pending = None,
+            EventKind::Allowed { id } | EventKind::Denied { id, .. } => {
+                pending.retain(|(p, _)| p != id);
+            }
             _ => {}
         }
     }
@@ -206,7 +227,7 @@ fn check_complete(events: &[Event]) -> Result<()> {
              replay never runs a tool, so it stops here"
         )));
     }
-    if let Some((id, name)) = pending {
+    if let Some((id, name)) = pending.first() {
         return Err(undecided(id, name));
     }
     if !matches!(
@@ -256,11 +277,13 @@ pub async fn replay(events: &[Event], sinks: &[&dyn LogSink]) -> Result<RunResul
                 name,
                 input,
                 parent,
+                kind,
             } => {
                 let node = Node {
                     name: name.clone(),
                     input: input.clone(),
                     model: model_next,
+                    kind: *kind,
                     ..Node::default()
                 };
                 plan.nodes.insert(id.clone(), node);
@@ -296,6 +319,11 @@ pub async fn replay(events: &[Event], sinks: &[&dyn LogSink]) -> Result<RunResul
                     n.result = Some((output.clone(), *is_error));
                 }
             }
+            EventKind::AgentStart { id, agent } => {
+                if let Some(n) = plan.nodes.get_mut(id) {
+                    n.agent = Some(agent.clone());
+                }
+            }
             EventKind::OutputInvalid { id, errors } => {
                 if let Some(n) = plan.nodes.get_mut(id) {
                     n.invalid = Some(errors.clone());
@@ -317,6 +345,7 @@ pub async fn replay(events: &[Event], sinks: &[&dyn LogSink]) -> Result<RunResul
             name: plan.nodes[&plan.root].name.clone(),
             plan: plan.clone(),
             kids: Vec::new(),
+            agent: None,
         },
     };
     // Same limits as logged, but the time limit is not enforced: replay never

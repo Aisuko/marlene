@@ -21,7 +21,10 @@
 //! a [`Tool`] or a [`Skill`], with JSON Schemas generated from its argument and
 //! return types; [`tool_fn`] and [`skill_fn`] do the same without the macros.
 //! A skill's output is checked against its output schema, and the run's output
-//! is JSON ([`RunResult::parse`] reads it as your type).
+//! is JSON ([`RunResult::parse`] reads it as your type). A skill can run calls
+//! in parallel ([`SkillCtx::join`]), call another agent ([`AgentSkill`]), and
+//! the [`Policy`] decides each call with its [`CallContext`] (kind, caller,
+//! depth, agent).
 //!
 //! ```
 //! # #[cfg(feature = "macros")] {
@@ -91,7 +94,7 @@ pub mod schema;
 pub mod skill;
 pub mod tool;
 
-pub use agent::{Agent, RunResult, run, run_with};
+pub use agent::{Agent, AgentSkill, RunResult, run, run_with};
 pub use error::{Error, Result};
 pub use limits::Limits;
 pub use llm_loop::LlmLoop;
@@ -103,10 +106,10 @@ pub use message::{ContentBlock, Message, Role, ToolResult, ToolUse};
 pub use model::{
     InferenceConfig, Model, ModelError, ModelRequest, ModelResponse, StopReason, Usage,
 };
-pub use policy::{AllowDeclared, Decision, Policy, PolicyError};
+pub use policy::{AllowDeclared, CallContext, CallKind, Decision, Policy, PolicyError};
 pub use profile::Profile;
 pub use replay::replay;
-pub use skill::{BoxFuture, FnSkill, Skill, SkillCtx, skill_fn};
+pub use skill::{BoxFuture, Call, FnSkill, Skill, SkillCtx, skill_fn};
 pub use tool::{FnTool, Tool, ToolError, ToolSpec, tool_fn};
 
 /// `#[marlene::tool]` and `#[marlene::skill]`: async functions as tools and

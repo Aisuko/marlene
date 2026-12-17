@@ -20,7 +20,7 @@ use crate::profile::Profile;
 use crate::replay::replay;
 use crate::skill::Skill;
 
-const USAGE: &str = "usage: [--profiles DIR] run [--profile NAME] [--max-steps N] [--max-tokens N] [--max-seconds N] [--log-dir DIR] <input> | show <log> | replay <log>";
+const USAGE: &str = "usage: [--profiles DIR] run [--profile NAME] [--max-steps N] [--max-tokens N] [--max-seconds N] [--max-parallel N] [--log-dir DIR] <input> | show <log> | replay <log>";
 
 /// Builds the agent for a run from the loaded profile: it reads the `[skill.<name>]`
 /// tables and fails with [`Error::Config`] when one is missing.
@@ -103,7 +103,8 @@ async fn run_cmd(
     while let [flag, value, tail @ ..] = rest {
         match *flag {
             "--profile" if name.is_none() => name = Some(*value),
-            "--model" | "--max-steps" | "--max-tokens" | "--max-seconds" | "--log-dir"
+            "--model" | "--max-steps" | "--max-tokens" | "--max-seconds" | "--max-parallel"
+            | "--log-dir"
                 if !flags.iter().any(|(f, _)| f == flag) =>
             {
                 flags.push((*flag, *value));

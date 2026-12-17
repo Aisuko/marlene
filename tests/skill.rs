@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use marlene::mock::{self, MockModel};
 use marlene::{
-    AllowDeclared, Decision, Error, Event, EventKind, Limits, LogSink, Policy, PolicyError, Skill,
-    SkillCtx, Tool, ToolError, ToolSpec, ToolUse, format_log, replay,
+    AllowDeclared, CallContext, Decision, Error, Event, EventKind, Limits, LogSink, Policy,
+    PolicyError, Skill, SkillCtx, Tool, ToolError, ToolSpec, format_log, replay,
 };
 mod common;
 use common::run;
@@ -118,7 +118,8 @@ struct DenyNamed(&'static [&'static str], AtomicUsize);
 
 #[async_trait]
 impl Policy for DenyNamed {
-    async fn check(&self, call: &ToolUse) -> Result<Decision, PolicyError> {
+    async fn check(&self, cx: &CallContext<'_>) -> Result<Decision, PolicyError> {
+        let call = cx.call;
         self.1.fetch_add(1, Ordering::SeqCst);
         Ok(match self.0.contains(&call.name.as_str()) {
             true => Decision::Deny("not today".into()),

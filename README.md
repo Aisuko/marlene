@@ -9,6 +9,7 @@ A small Rust runtime that turns every AI agent run into evidence: governed, logg
 
 - Tools and skills are Rust functions: `#[marlene::tool]` / `#[marlene::skill]` on an `async fn` (or `tool_fn` / `skill_fn` without macros) generate the JSON Schemas from the argument and return types. The model decides which function runs; your code decides how.
 - An agent is a name plus one root skill. A skill is Rust code that reaches tools and sub-skills only through `SkillCtx`, so policy, limits and events apply to every call.
+- Orchestration in code: `SkillCtx::join` runs calls in parallel (each governed, `Limits::max_parallel`), `AgentSkill` lets one agent call another, and the policy sees a `CallContext` (kind, caller, depth, agent).
 - Every call is logged as an event; any run can be replayed offline from its log. A skill's output is checked against its output schema, and the run's output is JSON (`RunResult::parse::<T>()`).
 - Your project implements the traits and compiles to one binary (`cli::main`) with `run`, `show` and `replay`.
 - MCP client (stdio, feature `mcp`, on by default): MCP tools are ordinary `Tool`s.

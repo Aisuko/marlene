@@ -61,6 +61,9 @@ pub struct Profile {
     /// Longest a run may take, in seconds; no limit when absent.
     #[serde(default)]
     pub max_seconds: Option<u64>,
+    /// Most calls of one `join` running at once; all at once when absent.
+    #[serde(default)]
+    pub max_parallel: Option<usize>,
 }
 
 fn default_max_steps() -> usize {
@@ -125,6 +128,7 @@ impl Profile {
                 "--max-steps" => self.max_steps = num()? as usize,
                 "--max-tokens" => self.max_total_tokens = Some(num()?),
                 "--max-seconds" => self.max_seconds = Some(num()?),
+                "--max-parallel" => self.max_parallel = Some(num()? as usize),
                 "--log-dir" => self.log.dir = (*value).into(),
                 _ => return Err(Error::Config(format!("unknown flag `{flag}`"))),
             }
@@ -140,6 +144,7 @@ impl Profile {
             max_steps: self.max_steps,
             max_total_tokens: self.max_total_tokens,
             max_time: self.max_seconds.map(Duration::from_secs),
+            max_parallel: self.max_parallel,
         }
     }
 
