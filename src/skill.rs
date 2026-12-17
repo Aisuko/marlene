@@ -13,7 +13,7 @@
 //! to each. Each call has its own id (`<parent id>.<n>`, the root is `1`) and its
 //! `tool_call` event names the parent call.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -102,6 +102,8 @@ pub(crate) struct RunState<'a> {
     /// without one, as in the original run.
     cut: AtomicBool,
     check: Check,
+    /// Every call id issued so far: what a skill may cite.
+    calls: Mutex<HashSet<String>>,
 }
 
 /// How skill outputs are checked.
@@ -135,6 +137,7 @@ impl<'a> RunState<'a> {
             fatal: Mutex::new(None),
             cut: AtomicBool::new(false),
             check: Check::Schema,
+            calls: Mutex::default(),
         }
     }
 
@@ -203,6 +206,16 @@ impl Call {
     }
 }
 
+/// A call's result with the call's id, so a skill can cite it
+/// ([`SkillCtx::cite`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sourced {
+    /// The id of the call (`<parent id>.<n>`).
+    pub id: String,
+    /// Its result.
+    pub result: Result<Value, ToolError>,
+}
+
 /// The only way a skill reaches its tools, sub-skills and models: allowlist,
 /// policy, limits and events all apply.
 pub struct SkillCtx<'a> {
@@ -215,6 +228,8 @@ pub struct SkillCtx<'a> {
     /// The agent the skill belongs to.
     agent: String,
     next: AtomicUsize,
+    /// A citation of an unknown call: the call fails with this.
+    miscited: Mutex<Option<String>>,
 }
 
 impl<'a> SkillCtx<'a> {
@@ -235,6 +250,7 @@ impl<'a> SkillCtx<'a> {
             skill: skill.name().to_string(),
             agent,
             next: AtomicUsize::new(0),
+            miscited: Mutex::default(),
         })
     }
 
@@ -258,14 +274,64 @@ impl<'a> SkillCtx<'a> {
     /// denial gives an error and the tool does not run. If a log sink fails the
     /// run ends: later calls do not start and the run fails once the skill returns.
     pub async fn call(&self, tool: &str, input: Value) -> Result<Value, ToolError> {
-        self.tool_as(self.next_id(), tool, input).await
+        self.call_sourced(tool, input).await.result
+    }
+
+    /// [`SkillCtx::call`], with the call's id.
+    pub async fn call_sourced(&self, tool: &str, input: Value) -> Sourced {
+        let id = self.next_id();
+        let result = self.tool_as(id.clone(), tool, input).await;
+        Sourced { id, result }
     }
 
     /// Call one of the skill's sub-skills, with the same governance as a tool
     /// call. The sub-skill gets its own context (id `<this id>.<n>`).
     pub async fn call_skill(&self, name: &str, input: Value) -> Result<Value, ToolError> {
-        self.skill_as(self.next_id(), CallKind::Skill, name, input)
-            .await
+        self.call_skill_sourced(name, input).await.result
+    }
+
+    /// [`SkillCtx::call_skill`], with the call's id.
+    pub async fn call_skill_sourced(&self, name: &str, input: Value) -> Sourced {
+        let id = self.next_id();
+        let result = self
+            .skill_as(id.clone(), CallKind::Skill, name, input)
+            .await;
+        Sourced { id, result }
+    }
+
+    /// Cite the calls this skill's result rests on, by id (from [`Sourced`],
+    /// or a log). Each must be a call made in this run; the citation is logged
+    /// as `cited {id, sources}`. An unknown id is an error and fails this call,
+    /// even if the skill goes on.
+    pub fn cite<S: AsRef<str>>(
+        &self,
+        sources: impl IntoIterator<Item = S>,
+    ) -> Result<(), ToolError> {
+        let sources: Vec<String> = sources
+            .into_iter()
+            .map(|s| s.as_ref().to_string())
+            .collect();
+        let unknown: Vec<&str> = {
+            let calls = lock(&self.run.calls);
+            sources
+                .iter()
+                .filter(|s| !calls.contains(s.as_str()))
+                .map(String::as_str)
+                .collect()
+        };
+        if !unknown.is_empty() {
+            let text = format!("cited call(s) not in this run: {}", unknown.join(", "));
+            lock(&self.miscited).get_or_insert_with(|| text.clone());
+            return Err(ToolError::Failed(text));
+        }
+        let cited = EventKind::Cited {
+            id: self.id.clone(),
+            sources,
+        };
+        self.run
+            .out
+            .emit(self.run.steps(), cited)
+            .map_err(|e| self.run.fail(e))
     }
 
     /// Run several tool and sub-skill calls at once; the results come back in
@@ -276,17 +342,25 @@ impl<'a> SkillCtx<'a> {
     /// start, in order, as running ones finish. The time limit cuts off every
     /// call still running.
     pub async fn join(&self, calls: Vec<Call>) -> Vec<Result<Value, ToolError>> {
+        let joined = self.join_sourced(calls).await;
+        joined.into_iter().map(|s| s.result).collect()
+    }
+
+    /// [`SkillCtx::join`], with each call's id.
+    pub async fn join_sourced(&self, calls: Vec<Call>) -> Vec<Sourced> {
         let calls: Vec<_> = calls
             .into_iter()
             .map(|call| {
                 let id = self.next_id();
                 async move {
-                    match call {
-                        Call::Tool { name, input } => self.tool_as(id, &name, input).await,
+                    let result = match call {
+                        Call::Tool { name, input } => self.tool_as(id.clone(), &name, input).await,
                         Call::Skill { name, input } => {
-                            self.skill_as(id, CallKind::Skill, &name, input).await
+                            self.skill_as(id.clone(), CallKind::Skill, &name, input)
+                                .await
                         }
-                    }
+                    };
+                    Sourced { id, result }
                 }
             })
             .collect();
@@ -451,6 +525,7 @@ impl<'a> SkillCtx<'a> {
         if lock(&self.run.fatal).is_some() {
             return Err(ToolError::Failed(ENDING.into()));
         }
+        lock(&self.run.calls).insert(id.clone());
         let call = ToolUse {
             id: id.clone(),
             name: name.into(),
@@ -537,7 +612,13 @@ pub(crate) async fn run_skill<'a>(
         };
         run.out.emit(run.steps(), start).map_err(|e| run.fail(e))?;
     }
-    let value = skill.run(input, &ctx).await;
+    let value = skill
+        .run(input, &ctx)
+        .await
+        .and_then(|value| match lock(&ctx.miscited).take() {
+            Some(text) => Err(ToolError::Failed(text)),
+            None => Ok(value),
+        });
     if sub.is_some() && !run.cut.load(Ordering::Relaxed) {
         let end = EventKind::AgentEnd { id: ctx.id.clone() };
         run.out.emit(run.steps(), end).map_err(|e| run.fail(e))?;

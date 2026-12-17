@@ -26,6 +26,11 @@
 //! the [`Policy`] decides each call with its [`CallContext`] (kind, caller,
 //! depth, agent).
 //!
+//! The log is evidence: events are hash-chained ([`verify`]), every run starts
+//! with a [`Manifest`] of what ran, a skill can cite the calls its answer rests
+//! on ([`SkillCtx::cite`]), and [`MemorySink`] / [`ChannelSink`] hand the
+//! events to a wrapper.
+//!
 //! ```
 //! # #[cfg(feature = "macros")] {
 //! use marlene::mock::{self, MockModel, ModelSkill};
@@ -77,11 +82,13 @@
 extern crate self as marlene;
 
 pub mod agent;
+pub mod chain;
 pub mod cli;
 pub mod error;
 pub mod limits;
 pub mod llm_loop;
 pub mod log;
+pub mod manifest;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod message;
@@ -95,13 +102,15 @@ pub mod skill;
 pub mod tool;
 
 pub use agent::{Agent, AgentSkill, RunResult, run, run_with};
+pub use chain::{Broken, verify};
 pub use error::{Error, Result};
 pub use limits::Limits;
 pub use llm_loop::LlmLoop;
 pub use log::{
-    Emitter, Event, EventKind, JsonlSink, LogSink, PrintSink, format_log, read_log,
-    read_log_partial, unknown_outcomes,
+    ChannelSink, Emitter, Event, EventKind, JsonlSink, LogSink, MemorySink, PrintSink, format_log,
+    read_log, read_log_partial, unknown_outcomes,
 };
+pub use manifest::{Manifest, SkillInfo};
 pub use message::{ContentBlock, Message, Role, ToolResult, ToolUse};
 pub use model::{
     InferenceConfig, Model, ModelError, ModelRequest, ModelResponse, StopReason, Usage,
@@ -109,7 +118,7 @@ pub use model::{
 pub use policy::{AllowDeclared, CallContext, CallKind, Decision, Policy, PolicyError};
 pub use profile::Profile;
 pub use replay::replay;
-pub use skill::{BoxFuture, Call, FnSkill, Skill, SkillCtx, skill_fn};
+pub use skill::{BoxFuture, Call, FnSkill, Skill, SkillCtx, Sourced, skill_fn};
 pub use tool::{FnTool, Tool, ToolError, ToolSpec, tool_fn};
 
 /// `#[marlene::tool]` and `#[marlene::skill]`: async functions as tools and

@@ -76,7 +76,18 @@ async fn run_show_and_replay() {
         .expect("e")
         .path();
     let events = marlene::read_log(&log).expect("read");
-    assert!(matches!(events[0].kind, marlene::EventKind::Profile { .. }));
+    let marlene::EventKind::Manifest(manifest) = &events[0].kind else {
+        panic!("first event is the manifest");
+    };
+    assert_eq!(manifest.agent, "plain");
+    assert_eq!(manifest.policy, "marlene::policy::AllowDeclared");
+    let marlene::EventKind::Profile { settings, .. } = &events[1].kind else {
+        panic!("then the profile");
+    };
+    assert_eq!(
+        manifest.profile_hash.as_deref(),
+        Some(marlene::manifest::profile_hash(settings).as_str())
+    );
     assert!(
         events
             .iter()
@@ -88,10 +99,56 @@ async fn run_show_and_replay() {
         .await
         .expect("show");
     assert!(shown.contains("profile default") && shown.contains("done: 1 steps"));
+    assert!(
+        shown.starts_with("manifest: agent plain on marlene "),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("\n| skill plain: Language model loop `plain`"),
+        "{shown}"
+    );
     let again = cli::execute(&build, &AllowDeclared, &args(&["replay", log]), &p)
         .await
         .expect("replay");
     assert_eq!(again, "hello");
+    let ok = cli::execute(&build, &AllowDeclared, &args(&["verify", log]), &p)
+        .await
+        .expect("verify");
+    assert_eq!(
+        ok,
+        format!("ok: {} events in 1 run(s), hash chain intact", events.len())
+    );
+    // An edited log fails, naming the event.
+    let text = std::fs::read_to_string(log).expect("read");
+    std::fs::write(log, text.replacen("hello", "HELLO", 1)).expect("write");
+    let e = cli::execute(&build, &AllowDeclared, &args(&["verify", log]), &p)
+        .await
+        .expect_err("tampered");
+    assert!(matches!(e, Error::Verify(_)), "{e}");
+    assert!(
+        e.to_string().contains("hash does not match the event"),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn the_build_id_goes_in_the_manifest() {
+    let d = dir("build", &[]);
+    std::fs::write(d.join("profiles/default.toml"), profile(&d, "")).expect("write");
+    let a = args(&["run", "--build", "abc123", "hi"]);
+    let out = cli::execute(&build, &AllowDeclared, &a, &d.join("profiles")).await;
+    assert_eq!(out.expect("run"), "hello");
+    let log = std::fs::read_dir(d.join("logs"))
+        .expect("logs")
+        .next()
+        .expect("one")
+        .expect("e")
+        .path();
+    let events = marlene::read_log(&log).expect("read");
+    let marlene::EventKind::Manifest(manifest) = &events[0].kind else {
+        panic!("first event is the manifest");
+    };
+    assert_eq!(manifest.build.as_deref(), Some("abc123"));
 }
 
 #[test]
@@ -280,14 +337,14 @@ async fn launch_flags_override_the_profile_and_are_logged() {
         .expect("one")
         .expect("e");
     let events = marlene::read_log(&log.path()).expect("read");
-    let marlene::EventKind::Profile { settings, .. } = &events[0].kind else {
-        panic!("first event is the profile");
+    let marlene::EventKind::Profile { settings, .. } = &events[1].kind else {
+        panic!("the profile follows the manifest");
     };
     assert_eq!(settings["skill"]["model"]["reply"], "hello");
     assert_eq!(settings["max_steps"], 3);
     assert_eq!(settings["max_total_tokens"], 1000);
     assert_eq!(settings["max_parallel"], 2);
-    let marlene::EventKind::Start { limits, .. } = &events[1].kind else {
+    let marlene::EventKind::Start { limits, .. } = &events[2].kind else {
         panic!("then the start");
     };
     assert_eq!(limits.max_parallel, Some(2));

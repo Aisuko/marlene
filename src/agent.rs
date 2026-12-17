@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::error::{Error, Result};
 use crate::limits::{Limits, Timer};
 use crate::log::{Emitter, EventKind, LogSink};
+use crate::manifest::Manifest;
 use crate::message::ToolUse;
 use crate::model::Usage;
 use crate::policy::{CallContext, CallKind, Policy};
@@ -134,8 +135,9 @@ pub async fn run(
     run_with(agent, input, policy, &Emitter::new(sinks), limits).await
 }
 
-/// Like [`run`], with an [`Emitter`] you made, so events emitted before the run
-/// (such as the profile) share its `run_id` and `seq`.
+/// Like [`run`], with an [`Emitter`] you made: give it a build id
+/// ([`Emitter::with_build`]) and a profile ([`Emitter::with_profile`]) for the
+/// run's manifest.
 pub async fn run_with(
     agent: &dyn Agent,
     input: &str,
@@ -143,21 +145,58 @@ pub async fn run_with(
     out: &Emitter<'_>,
     limits: &Limits,
 ) -> Result<RunResult> {
-    run_clocked(agent, input, policy, out, limits, true, Check::Schema).await
+    run_clocked(agent, input, policy, out, limits, Mode::default()).await
 }
 
-/// [`run_with`], optionally without enforcing the time limit (replay, which
-/// must not depend on the clock, still logs the limits it was given).
+/// How a run is made: live, or a replay.
+pub(crate) struct Mode {
+    /// Enforce the time limit (replay, which must not depend on the clock,
+    /// still logs the limits it was given).
+    pub(crate) clock: bool,
+    /// How skill outputs are checked.
+    pub(crate) check: Check,
+    /// Replay: the logged manifest, logged again as it was.
+    pub(crate) manifest: Option<Manifest>,
+}
+
+impl Default for Mode {
+    fn default() -> Self {
+        Self {
+            clock: true,
+            check: Check::Schema,
+            manifest: None,
+        }
+    }
+}
+
+/// [`run_with`] in a [`Mode`]. The run's events: `manifest`, `profile` (if the
+/// emitter has one), `start`, the calls, then `end` or `error`.
 pub(crate) async fn run_clocked(
     agent: &dyn Agent,
     input: &str,
     policy: &dyn Policy,
     out: &Emitter<'_>,
     limits: &Limits,
-    clock: bool,
-    check: Check,
+    mode: Mode,
 ) -> Result<RunResult> {
     limits.validate()?;
+    let skill = agent.skill();
+    let profile = out.profile();
+    let manifest = mode.manifest.unwrap_or_else(|| {
+        Manifest::new(
+            agent,
+            skill.as_ref(),
+            policy.name(),
+            limits,
+            profile.map(|(_, settings)| settings),
+            out.build(),
+        )
+    });
+    out.emit(0, EventKind::Manifest(Box::new(manifest)))?;
+    if let Some((name, settings)) = profile {
+        let (name, settings) = (name.clone(), settings.clone());
+        out.emit(0, EventKind::Profile { name, settings })?;
+    }
     out.emit(
         0,
         EventKind::Start {
@@ -166,7 +205,8 @@ pub(crate) async fn run_clocked(
             limits: limits.clone(),
         },
     )?;
-    match run_root(agent, input, policy, out, limits, clock, check).await {
+    let (clock, check) = (mode.clock, mode.check);
+    match run_root(agent, skill, input, policy, out, limits, clock, check).await {
         Ok(r) => {
             out.emit(
                 0,
@@ -190,8 +230,10 @@ pub(crate) async fn run_clocked(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_root(
     agent: &dyn Agent,
+    skill: Box<dyn Skill>,
     input: &str,
     policy: &dyn Policy,
     out: &Emitter<'_>,
@@ -199,7 +241,6 @@ async fn run_root(
     clock: bool,
     check: Check,
 ) -> Result<RunResult> {
-    let skill = agent.skill();
     check_tree(skill.as_ref())?;
     // One deadline for the whole run; the timer thread ends when the state drops.
     let timer = limits

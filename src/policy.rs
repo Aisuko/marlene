@@ -69,6 +69,11 @@ pub trait Policy: Send + Sync {
     /// Decide about `cx.call`. Only calls to tools and skills the calling
     /// skill declares get here.
     async fn check(&self, cx: &CallContext<'_>) -> Result<Decision, PolicyError>;
+
+    /// The policy's name in the run manifest (default: its type name).
+    fn name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
 }
 
 /// Allows every call to a tool the agent declares (the allowlist still applies).
